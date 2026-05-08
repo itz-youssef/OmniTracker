@@ -1,0 +1,87 @@
+# OmniTrack - Core dependencies
+# Python 3.10+
+#
+# Install with:
+#   pip install -r requirements.txt
+#
+# Notes:
+# - pycuda / TensorRT are NOT required and are intentionally NOT installed.
+# - Transformers / CLIP / onnx are optional. Uncomment the section below
+#   if you actually want open-vocab CLIP classification or RT-DETRv2 or
+#   the HuggingFace Depth-Anything-v2 backend.
+# - mediapipe is NOT used anywhere in the project.
+
+# ── Deep Learning ────────────────────────────────────────────────────────────
+# Use whichever torch wheel matches your CUDA. The default wheel from PyPI
+# is a CPU build and works fine; OmniTrack will auto-fall back to CPU if no
+# CUDA device is found.
+torch>=2.2.0
+torchvision>=0.17.0
+
+# ── Computer Vision ─────────────────────────────────────────────────────────
+opencv-python>=4.9.0
+Pillow>=10.2.0
+
+# ── Detection ───────────────────────────────────────────────────────────────
+ultralytics>=8.1.0          # YOLOv10
+
+# ── Tracking ────────────────────────────────────────────────────────────────
+filterpy>=1.4.5
+scipy>=1.12.0
+lap>=0.4.0
+
+# ── Anomaly detection ──────────────────────────────────────────────────────
+einops>=0.7.0
+
+# ── API & streaming ─────────────────────────────────────────────────────────
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+websockets>=12.0
+python-multipart>=0.0.9
+aiofiles>=23.2.1
+httpx>=0.27.0
+
+# ── Data & serialization ────────────────────────────────────────────────────
+numpy>=1.26.0
+pydantic>=2.6.0
+
+# ── Logging & UX ────────────────────────────────────────────────────────────
+loguru>=0.7.2
+rich>=13.7.0
+
+# ── Configuration ───────────────────────────────────────────────────────────
+PyYAML>=6.0.1
+
+# ── Testing (optional but cheap) ────────────────────────────────────────────
+pytest>=8.0.0
+pytest-asyncio>=0.23.5
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OPTIONAL — uncomment what you need
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Open-vocabulary CLIP detection head (detection.use_open_vocab: true)
+# transformers>=4.38.0
+# git+https://github.com/openai/CLIP.git
+
+# RT-DETRv2 detector backbone
+# transformers>=4.38.0
+# timm>=0.9.16
+
+# HuggingFace Depth-Anything-v2 (depth.enabled: true). If transformers is
+# not installed, OmniTrack silently falls back to MiDaS via torch.hub, and
+# if that also fails it disables depth without breaking the pipeline.
+# transformers>=4.38.0
+
+# ONNX export / inference acceleration
+# onnx>=1.16.0
+# onnxruntime>=1.17.0     # or onnxruntime-gpu for CUDA
+
+# TensorRT optimisation — install separately, not via pip on most systems
+# tensorrt>=10.0.0
+# pycuda>=2024.1          # NOT used — kept commented intentionally
+
+# Production extras
+# redis>=5.0.1
+# celery>=5.3.6
+# prometheus-client>=0.20.0

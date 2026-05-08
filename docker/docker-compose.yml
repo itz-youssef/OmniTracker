@@ -1,0 +1,43 @@
+version: "3.9"
+
+services:
+
+  omnitrack-api:
+    image: omnitrack:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      - OMNITRACK_CONFIG=/app/configs/config.yaml
+    volumes:
+      - ../models:/app/models
+      - ../configs:/app/configs
+      - ../outputs:/app/outputs
+    ports:
+      - "8000:8000"
+    devices:
+      - /dev/video0:/dev/video0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  omnitrack-dashboard:
+    image: omnitrack-dashboard:latest
+    build:
+      context: ../frontend
+      dockerfile: ../docker/Dockerfile.frontend
+    ports:
+      - "5173:80"
+    environment:
+      - VITE_API_URL=http://localhost:8000
+      - VITE_WS_URL=ws://localhost:8000/ws
+    depends_on:
+      omnitrack-api:
+        condition: service_healthy
+    restart: unless-stopped

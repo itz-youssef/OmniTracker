@@ -1,0 +1,100 @@
+# OmniTrack Configuration
+# configs/config.yaml
+
+system:
+  device: "cuda"               # auto-falls back to "cpu" if CUDA missing
+  half_precision: false        # FP16 inference
+  num_workers: 4
+  seed: 42
+  log_level: "INFO"
+  output_dir: "outputs"
+
+camera:
+  source:  'E:\Computer science\python\Computer Vision\Youssef''work\Omni track\test_video.f399.mp4'                 # 0=default webcam, or path/RTSP URL string
+  width: 1280                  # webcam-friendly default
+  height: 720
+  fps: 30
+  buffer_size: 2
+
+detection:
+  model: "yolov10x"            # yolov10n/s/m/b/l/x or rtdetr-l/x
+  weights: "models/yolov10x.pt"
+  conf_threshold: 0.35
+  iou_threshold: 0.45
+  max_det: 300
+  input_size: 640
+  classes: null                # null = all COCO classes
+  # Open-vocabulary (CLIP) settings — off by default (needs CLIP install)
+  use_open_vocab: true
+  clip_model: "ViT-L/14"
+  open_vocab_classes: ["person wearing a ski mask", "person in a black hoodie", "store customer", "person looking at phones"]
+  clip_threshold: 0.2
+
+tracking:
+  algorithm: "bytetrack"       # bytetrack or strongsort
+  # ByteTrack params
+  track_thresh: 0.2
+  track_buffer: 30             # frames to keep lost tracks
+  match_thresh: 0.8
+  # Re-identification — disabled by default because the OSNet weights
+  # are not shipped with the repo. Random-init ReID *hurts* tracking,
+  # so we leave it off until you supply real weights.
+  use_reid: false
+  reid_weights: "models/osnet_x1_0.pth"
+  reid_threshold: 0.4
+  reid_input_size: [256, 128]
+  max_reid_distance: 0.6
+
+depth:
+  # Depth estimation is heavy and requires `transformers` to be installed
+  # for the HuggingFace Depth-Anything-v2 backend (or torch.hub MiDaS as
+  # a fallback). Disabled by default so the pipeline runs out-of-the-box
+  # without extra deps. Flip to `true` once you've installed transformers
+  # to enable monocular 3D fusion.
+  enabled: false
+  model: "depth-anything-v2-small"
+  weights: "models/depth_anything_v2_vits.pth"
+  input_size: 518
+  metric_depth: false
+  camera_intrinsics:
+    fx: 1050.0
+    fy: 1050.0
+    cx: 640.0
+    cy: 360.0
+
+anomaly:
+  enabled: true
+  model_weights: "models/anomaly_transformer.pth"
+  history_len: 60              # frames of track history to consider
+  feature_dim: 256
+  num_heads: 8
+  num_layers: 4
+  # Event rules
+  loitering_threshold_s: 5.0   # seconds stationary to trigger
+  crowd_density_threshold: 0.15
+  speed_anomaly_sigma: 3.0     # std deviations from mean track speed
+  forbidden_zones: []
+
+engine:
+  use_tensorrt: false
+  trt_workspace_mb: 4096
+  trt_precision: "fp16"
+  trt_cache_dir: "models/trt_cache"
+  async_pipeline: true
+  pipeline_buffer: 3
+
+api:
+  host: "0.0.0.0"
+  port: 8000
+  ws_port: 8001
+  cors_origins: ["http://localhost:3000", "http://localhost:5173"]
+  max_connections: 50
+  broadcast_fps: 30
+  auth_token: null
+
+dashboard:
+  enabled: true
+  port: 5173
+  heatmap_decay: 0.98
+  trajectory_max_age: 300
+  alert_retention_s: 3600

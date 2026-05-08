@@ -1,0 +1,5098 @@
+This file is a merged representation of a subset of the codebase, containing files not matching ignore patterns, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of a subset of the repository's contents that is considered the most important context.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching these patterns are excluded: /locales/, /assets/, /pnpm-lock.yaml, /.svg, **/.png
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+anomaly/__init__.py
+anomaly/detector.py
+api/__init__.py
+api/server.py
+configs/config.yaml
+depth/__init__.py
+depth/estimator.py
+detection/__init__.py
+detection/detector.py
+docker/docker-compose.yml
+docker/Dockerfile
+docker/Dockerfile.frontend
+engine/__init__.py
+engine/pipeline.py
+frontend/index.html
+frontend/package.json
+frontend/src/App.jsx
+frontend/src/components/AlertPanel.jsx
+frontend/src/components/HeatmapCanvas.jsx
+frontend/src/components/StatsBar.jsx
+frontend/src/components/TrackTable.jsx
+frontend/src/components/TrajectoryMap.jsx
+frontend/src/components/VideoFeed.jsx
+frontend/src/hooks/useAlerts.js
+frontend/src/hooks/useWebSocket.js
+frontend/src/index.css
+frontend/src/main.jsx
+frontend/vite.config.js
+main.py
+models/yolov10x.pt
+README.md
+requirements.txt
+scripts/export_trt.py
+scripts/train_anomaly.py
+test_video_138.mp4
+test_video.f137.mp4
+test_video.f398.mp4
+test_video.f399.mp4
+test_video.f401.mp4
+test_video.f402.mp4
+test_video.f403.mp4
+test_video.f404.mp4
+tests/__init__.py
+tests/test_omnitrack.py
+tracking/__init__.py
+tracking/tracker.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="anomaly/__init__.py">
+
+</file>
+
+<file path="anomaly/detector.py">
+"""
+OmniTrack Anomaly Detection Module
+Transformer-based spatiotemporal anomaly detection over track histories.
+Detects: loitering, crowd density anomalies, speed anomalies, forbidden-zone violations.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from loguru import logger
+
+from tracking.tracker import Track
+
+
+# ──────────────────────────────────────────────
+# Alert types
+# ──────────────────────────────────────────────
+
+class AlertType(Enum):
+    LOITERING = "loitering"
+    CROWD_SURGE = "crowd_surge"
+    SPEED_ANOMALY = "speed_anomaly"
+    FORBIDDEN_ZONE = "forbidden_zone"
+    TRAJECTORY_ANOMALY = "trajectory_anomaly"
+    DISAPPEARANCE = "disappearance"
+
+
+@dataclass
+class Alert:
+    alert_type: AlertType
+    track_id: Optional[int]
+    frame_id: int
+    timestamp: float
+    confidence: float
+    message: str
+    bbox: Optional[List[float]] = None
+    extra: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "type": self.alert_type.value,
+            "track_id": self.track_id,
+            "frame_id": self.frame_id,
+            "timestamp": self.timestamp,
+            "confidence": round(self.confidence, 3),
+            "message": self.message,
+            "bbox": self.bbox,
+            "extra": self.extra,
+        }
+
+
+# ──────────────────────────────────────────────
+# Track feature encoder
+# ──────────────────────────────────────────────
+
+def encode_track_history(
+    track: Track,
+    history_len: int,
+    frame_w: int,
+    frame_h: int,
+) -> np.ndarray:
+    """
+    Encode last `history_len` frames of a track into a feature sequence.
+    Features per frame: [norm_cx, norm_cy, norm_w, norm_h, conf, vx, vy, speed, accel]
+    Returns: (T, 9) float32 array, zero-padded if track is shorter than T.
+    """
+    T = min(len(track.bbox_history), history_len)
+    feats = np.zeros((history_len, 9), dtype=np.float32)
+
+    if T < 2:
+        return feats
+
+    bboxes = np.stack(track.bbox_history[-T:])  # (T, 4) xyxy
+    cx = ((bboxes[:, 0] + bboxes[:, 2]) / 2) / frame_w
+    cy = ((bboxes[:, 1] + bboxes[:, 3]) / 2) / frame_h
+    bw = (bboxes[:, 2] - bboxes[:, 0]) / frame_w
+    bh = (bboxes[:, 3] - bboxes[:, 1]) / frame_h
+    confs = np.array(track.conf_history[-T:], dtype=np.float32)
+
+    # Velocity
+    vcx = np.gradient(cx)
+    vcy = np.gradient(cy)
+    speed = np.sqrt(vcx ** 2 + vcy ** 2)
+    accel = np.gradient(speed)
+
+    data = np.stack([cx, cy, bw, bh, confs, vcx, vcy, speed, accel], axis=1)  # (T, 9)
+    feats[history_len - T:] = data  # right-align
+    return feats
+
+
+# ──────────────────────────────────────────────
+# Positional encoding
+# ──────────────────────────────────────────────
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model: int, max_len: int = 512, dropout: float = 0.1):
+        super().__init__()
+        self.dropout = nn.Dropout(p=dropout)
+        pe = torch.zeros(max_len, d_model)
+        pos = torch.arange(max_len).unsqueeze(1).float()
+        div = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(pos * div)
+        pe[:, 1::2] = torch.cos(pos * div)
+        self.register_buffer("pe", pe.unsqueeze(0))  # (1, max_len, d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.pe[:, :x.size(1)]
+        return self.dropout(x)
+
+
+# ──────────────────────────────────────────────
+# Anomaly Transformer
+# ──────────────────────────────────────────────
+
+class AnomalyTransformer(nn.Module):
+    """
+    Temporal transformer that reconstructs normal track sequences.
+    High reconstruction error → anomaly.
+    Architecture: input projection → transformer encoder → decoder head.
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 9,
+        d_model: int = 256,
+        nhead: int = 8,
+        num_layers: int = 4,
+        seq_len: int = 60,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.input_proj = nn.Linear(input_dim, d_model)
+        self.pos_enc = PositionalEncoding(d_model, max_len=seq_len + 1, dropout=dropout)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=d_model * 4,
+            dropout=dropout,
+            batch_first=True,
+            norm_first=True,   # Pre-LN for stability
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+        # Reconstruction head
+        self.decoder = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model // 2, input_dim),
+        )
+
+        # Anomaly score head (binary)
+        self.anomaly_head = nn.Sequential(
+            nn.Linear(d_model, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
+            nn.Sigmoid(),
+        )
+
+        self._init_weights()
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        x: (B, T, input_dim)
+        Returns: reconstruction (B, T, input_dim), anomaly_score (B,), encoded (B, T, d_model)
+        """
+        h = self.input_proj(x)        # (B, T, d_model)
+        h = self.pos_enc(h)
+        h = self.encoder(h)           # (B, T, d_model)
+        recon = self.decoder(h)       # (B, T, input_dim)
+        # Global anomaly score = mean over time of token anomaly scores
+        scores = self.anomaly_head(h).squeeze(-1)  # (B, T)
+        global_score = scores.mean(dim=1)           # (B,)
+        return recon, global_score, h
+
+    def reconstruction_error(self, x: torch.Tensor, recon: torch.Tensor) -> torch.Tensor:
+        """Per-timestep MAE. Returns (B, T)."""
+        return (x - recon).abs().mean(dim=-1)
+
+
+# ──────────────────────────────────────────────
+# Anomaly Detector
+# ──────────────────────────────────────────────
+
+class AnomalyDetector:
+    """
+    Full anomaly detection system combining:
+    1. Transformer-based trajectory anomaly scoring
+    2. Rule-based events (loitering, crowd, forbidden zones)
+    """
+
+    def __init__(self, cfg: dict, device: str = "cuda", frame_w: int = 1920, frame_h: int = 1080):
+        self.cfg = cfg
+        self.device = device
+        self.enabled = cfg.get("enabled", True)
+        self.frame_w = frame_w
+        self.frame_h = frame_h
+
+        self.history_len = cfg.get("history_len", 60)
+        self.loitering_thresh = cfg.get("loitering_threshold_s", 5.0)
+        self.crowd_density_thresh = cfg.get("crowd_density_threshold", 0.15)
+        self.speed_sigma = cfg.get("speed_anomaly_sigma", 3.0)
+
+        forbidden = cfg.get("forbidden_zones", [])
+        self.forbidden_zones = [np.array(z, dtype=np.float32) for z in forbidden]
+
+        # Load transformer model
+        self.model: Optional[AnomalyTransformer] = None
+        if self.enabled:
+            try:
+                self.model = AnomalyTransformer(
+                    input_dim=9,
+                    d_model=cfg.get("feature_dim", 256),
+                    nhead=cfg.get("num_heads", 8),
+                    num_layers=cfg.get("num_layers", 4),
+                    seq_len=self.history_len,
+                ).to(device)
+                weights = cfg.get("model_weights", "models/anomaly_transformer.pth")
+                p = Path(weights)
+                if p.exists():
+                    state = torch.load(weights, map_location=device)
+                    self.model.load_state_dict(state, strict=False)
+                    logger.info(f"Anomaly transformer loaded from {weights}")
+                else:
+                    logger.warning(
+                        f"Anomaly weights not found at {weights}. "
+                        "Transformer-based scoring is disabled (rule-based "
+                        "checks still active). Train the model with "
+                        "scripts/train_anomaly.py to enable it."
+                    )
+                    # With random init the transformer scores are meaningless
+                    # and produce false trajectory-anomaly alerts every frame,
+                    # so we drop the model and keep only the rule engine.
+                    self.model = None
+                if self.model is not None:
+                    self.model.eval()
+            except Exception as e:
+                logger.warning(f"Anomaly transformer init failed ({e}); rule-based only.")
+                self.model = None
+
+        # Track speed statistics for anomaly threshold
+        self._speed_stats: Dict[int, List[float]] = {}
+        # Reconstruction error threshold (set during training / calibration)
+        self.recon_error_threshold = 0.15
+        # Track entry times for loitering
+        self._track_entry_time: Dict[int, float] = {}
+        # Track last seen position for zone check cache
+        self._alerted: Dict[str, float] = {}  # key → last alert time
+
+        logger.info(f"AnomalyDetector initialized | enabled={self.enabled}")
+
+    # ── Transformer-based trajectory anomaly ──
+
+    @torch.inference_mode()
+    def score_trajectories(
+        self, tracks: List[Track]
+    ) -> Dict[int, float]:
+        """Returns track_id → anomaly_score [0,1]."""
+        if self.model is None or not tracks:
+            return {}
+
+        seqs = []
+        for t in tracks:
+            feat = encode_track_history(t, self.history_len, self.frame_w, self.frame_h)
+            seqs.append(feat)
+
+        batch = torch.from_numpy(np.stack(seqs)).to(self.device)  # (N, T, 9)
+        recon, global_scores, _ = self.model(batch)
+        recon_errors = self.model.reconstruction_error(batch, recon).mean(dim=1)  # (N,)
+
+        scores = {}
+        for i, t in enumerate(tracks):
+            combined = 0.6 * float(global_scores[i]) + 0.4 * min(float(recon_errors[i]) / (self.recon_error_threshold + 1e-8), 1.0)
+            scores[t.track_id] = float(combined)
+        return scores
+
+    # ── Rule-based detectors ──
+
+    def _check_loitering(
+        self, track: Track, frame_id: int, fps: float = 30.0
+    ) -> Optional[Alert]:
+        if track.track_id not in self._track_entry_time:
+            self._track_entry_time[track.track_id] = time.time()
+            return None
+
+        # Estimate displacement over last N frames
+        if len(track.bbox_history) >= 10:
+            old = track.bbox_history[-10]
+            new = track.bbox_history[-1]
+            old_cx = (old[0] + old[2]) / 2
+            new_cx = (new[0] + new[2]) / 2
+            old_cy = (old[1] + old[3]) / 2
+            new_cy = (new[1] + new[3]) / 2
+            disp = math.hypot(new_cx - old_cx, new_cy - old_cy)
+            box_size = max(track.bbox[2] - track.bbox[0], 10)
+            if disp / box_size > 0.2:  # track is moving
+                self._track_entry_time[track.track_id] = time.time()
+                return None
+
+        elapsed = time.time() - self._track_entry_time[track.track_id]
+        if elapsed >= self.loitering_thresh:
+            key = f"loiter_{track.track_id}"
+            if time.time() - self._alerted.get(key, 0) > 10.0:
+                self._alerted[key] = time.time()
+                return Alert(
+                    alert_type=AlertType.LOITERING,
+                    track_id=track.track_id,
+                    frame_id=frame_id,
+                    timestamp=time.time(),
+                    confidence=min(1.0, elapsed / (self.loitering_thresh * 2)),
+                    message=f"Track {track.track_id} ({track.class_name}) loitering for {elapsed:.1f}s",
+                    bbox=track.bbox.tolist(),
+                )
+        return None
+
+    def _check_forbidden_zones(
+        self, track: Track, frame_id: int
+    ) -> Optional[Alert]:
+        if not self.forbidden_zones:
+            return None
+        cx, cy = track.center
+        for i, zone in enumerate(self.forbidden_zones):
+            x1, y1, x2, y2 = zone
+            if x1 <= cx <= x2 and y1 <= cy <= y2:
+                key = f"zone_{i}_{track.track_id}"
+                if time.time() - self._alerted.get(key, 0) > 5.0:
+                    self._alerted[key] = time.time()
+                    return Alert(
+                        alert_type=AlertType.FORBIDDEN_ZONE,
+                        track_id=track.track_id,
+                        frame_id=frame_id,
+                        timestamp=time.time(),
+                        confidence=0.95,
+                        message=f"Track {track.track_id} entered forbidden zone {i}",
+                        bbox=track.bbox.tolist(),
+                        extra={"zone_id": i, "zone": zone.tolist()},
+                    )
+        return None
+
+    def _check_speed_anomaly(
+        self, track: Track, frame_id: int
+    ) -> Optional[Alert]:
+        if len(track.bbox_history) < 5:
+            return None
+
+        bboxes = np.stack(track.bbox_history[-20:] if len(track.bbox_history) >= 20 else track.bbox_history)
+        cx = (bboxes[:, 0] + bboxes[:, 2]) / 2 / self.frame_w
+        cy = (bboxes[:, 1] + bboxes[:, 3]) / 2 / self.frame_h
+        speeds = np.sqrt(np.gradient(cx) ** 2 + np.gradient(cy) ** 2)
+
+        stats = self._speed_stats.setdefault(track.track_id, [])
+        stats.extend(speeds.tolist())
+        stats = stats[-500:]
+        self._speed_stats[track.track_id] = stats
+
+        if len(stats) < 20:
+            return None
+
+        mu, sigma = float(np.mean(stats)), float(np.std(stats))
+        current = speeds[-1]
+        if sigma > 1e-6 and abs(current - mu) > self.speed_sigma * sigma:
+            key = f"speed_{track.track_id}"
+            if time.time() - self._alerted.get(key, 0) > 3.0:
+                self._alerted[key] = time.time()
+                z = (current - mu) / sigma
+                return Alert(
+                    alert_type=AlertType.SPEED_ANOMALY,
+                    track_id=track.track_id,
+                    frame_id=frame_id,
+                    timestamp=time.time(),
+                    confidence=min(1.0, abs(z) / (self.speed_sigma * 2)),
+                    message=f"Track {track.track_id} speed anomaly (z={z:.1f}σ)",
+                    bbox=track.bbox.tolist(),
+                    extra={"speed": round(current, 4), "mu": round(mu, 4), "sigma": round(sigma, 4)},
+                )
+        return None
+
+    def _check_crowd(self, tracks: List[Track], frame_id: int) -> Optional[Alert]:
+        """Simple crowd density: people per normalized frame area."""
+        people = [t for t in tracks if t.class_name == "person"]
+        density = len(people) / (self.frame_w * self.frame_h / 10000)
+        if density >= self.crowd_density_thresh:
+            key = "crowd"
+            if time.time() - self._alerted.get(key, 0) > 5.0:
+                self._alerted[key] = time.time()
+                return Alert(
+                    alert_type=AlertType.CROWD_SURGE,
+                    track_id=None,
+                    frame_id=frame_id,
+                    timestamp=time.time(),
+                    confidence=min(1.0, density / (self.crowd_density_thresh * 2)),
+                    message=f"Crowd density alert: {len(people)} persons detected (density={density:.3f})",
+                    extra={"count": len(people), "density": round(density, 4)},
+                )
+        return None
+
+    # ── Main update ──
+
+    def detect(
+        self,
+        tracks: List[Track],
+        frame_id: int,
+    ) -> Tuple[List[Alert], Dict[int, float]]:
+        """
+        Run all anomaly detectors.
+        Returns: (list of alerts, track_id → anomaly_score dict)
+        """
+        if not self.enabled:
+            return [], {}
+
+        alerts: List[Alert] = []
+
+        # Transformer scores
+        traj_scores = self.score_trajectories(tracks)
+
+        # Trajectory anomaly alerts
+        for track in tracks:
+            score = traj_scores.get(track.track_id, 0.0)
+            if score > 0.75:
+                key = f"traj_{track.track_id}"
+                if time.time() - self._alerted.get(key, 0) > 5.0:
+                    self._alerted[key] = time.time()
+                    alerts.append(Alert(
+                        alert_type=AlertType.TRAJECTORY_ANOMALY,
+                        track_id=track.track_id,
+                        frame_id=frame_id,
+                        timestamp=time.time(),
+                        confidence=score,
+                        message=f"Track {track.track_id} trajectory anomaly (score={score:.2f})",
+                        bbox=track.bbox.tolist(),
+                    ))
+
+        # Rule-based checks
+        for track in tracks:
+            for checker in [self._check_loitering, self._check_forbidden_zones, self._check_speed_anomaly]:
+                alert = checker(track, frame_id)
+                if alert:
+                    alerts.append(alert)
+
+        crowd_alert = self._check_crowd(tracks, frame_id)
+        if crowd_alert:
+            alerts.append(crowd_alert)
+
+        return alerts, traj_scores
+
+
+# Fix missing Path import
+from pathlib import Path
+</file>
+
+<file path="api/__init__.py">
+
+</file>
+
+<file path="api/server.py">
+"""
+OmniTrack API Server
+FastAPI + WebSocket backend. Broadcasts track/alert/stats data at 30 Hz.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional, Set
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from loguru import logger
+from pydantic import BaseModel
+
+from engine.pipeline import FramePacket, OmniTrackPipeline
+
+
+# ──────────────────────────────────────────────
+# Global state
+# ──────────────────────────────────────────────
+
+_pipeline: Optional[OmniTrackPipeline] = None
+_latest_packet: Optional[FramePacket] = None
+_ws_clients: Set[WebSocket] = set()
+_alert_log: List[dict] = []
+_MAX_ALERT_LOG = 1000
+
+
+# ──────────────────────────────────────────────
+# Lifespan (startup/shutdown)
+# ──────────────────────────────────────────────
+def set_pipeline(p):
+    global _pipeline
+    _pipeline = p
+    p.add_callback(_on_frame)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.success("API server started")
+    yield
+    logger.info("API server shutdown")
+
+def _on_frame(packet: FramePacket):
+    global _latest_packet, _alert_log
+    _latest_packet = packet
+    for alert in packet.alerts:
+        d = alert.to_dict()
+        _alert_log.append(d)
+        if len(_alert_log) > _MAX_ALERT_LOG:
+            _alert_log.pop(0)
+    asyncio.ensure_future(_broadcast(packet))
+
+
+async def _broadcast(packet: FramePacket):
+    global _ws_clients
+    
+    if not _ws_clients:
+        return
+    payload = _packet_to_json(packet)
+    data = json.dumps(payload)
+    dead = set()
+    for ws in list(_ws_clients):
+        try:
+            await ws.send_text(data)
+        except Exception:
+            dead.add(ws)
+    _ws_clients -= dead
+
+
+def _packet_to_json(packet: FramePacket) -> dict:
+    return {
+        "type": "frame",
+        "frame_id": packet.frame_id,
+        "timestamp": packet.timestamp,
+        "tracks": [t.to_dict() for t in packet.tracks],
+        "alerts": [a.to_dict() for a in packet.alerts],
+        "anomaly_scores": {str(k): round(v, 3) for k, v in packet.anomaly_scores.items()},
+        "latency": packet.latency_ms(),
+        "stats": _pipeline.get_stats() if _pipeline else {},
+    }
+
+
+# ──────────────────────────────────────────────
+# App
+# ──────────────────────────────────────────────
+
+app = FastAPI(
+    title="OmniTrack API",
+    description="Real-time multi-object tracking and anomaly detection",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ──────────────────────────────────────────────
+# REST endpoints
+# ──────────────────────────────────────────────
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "timestamp": time.time()}
+
+
+@app.get("/stats")
+def stats():
+    if _pipeline is None:
+        raise HTTPException(503, "Pipeline not running")
+    return _pipeline.get_stats()
+
+
+@app.get("/tracks")
+def get_tracks():
+    if _latest_packet is None:
+        return {"tracks": [], "frame_id": 0}
+    return {
+        "frame_id": _latest_packet.frame_id,
+        "tracks": [t.to_dict() for t in _latest_packet.tracks],
+    }
+
+
+@app.get("/alerts")
+def get_alerts(limit: int = 100):
+    return {"alerts": _alert_log[-limit:], "total": len(_alert_log)}
+
+
+@app.delete("/alerts")
+def clear_alerts():
+    _alert_log.clear()
+    return {"cleared": True}
+
+
+@app.get("/frame/jpeg")
+def get_latest_frame():
+    """Return latest annotated frame as JPEG."""
+    if _latest_packet is None or _pipeline is None:
+        raise HTTPException(503, "No frame available")
+    vis = _pipeline.visualize(_latest_packet)
+    _, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return StreamingResponse(iter([buf.tobytes()]), media_type="image/jpeg")
+
+
+@app.get("/frame/base64")
+def get_frame_b64():
+    if _latest_packet is None or _pipeline is None:
+        raise HTTPException(503, "No frame available")
+    vis = _pipeline.visualize(_latest_packet)
+    _, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    b64 = base64.b64encode(buf.tobytes()).decode()
+    return {"image": b64, "frame_id": _latest_packet.frame_id}
+
+
+@app.get("/depth/base64")
+def get_depth_b64():
+    if _latest_packet is None or _latest_packet.depth_map is None:
+        raise HTTPException(503, "No depth map available")
+    d = _latest_packet.depth_map
+    d_uint8 = (d * 255).astype(np.uint8)
+    d_color = cv2.applyColorMap(d_uint8, cv2.COLORMAP_INFERNO)
+    _, buf = cv2.imencode(".jpg", d_color, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    return {"image": base64.b64encode(buf.tobytes()).decode()}
+
+
+class ForbiddenZone(BaseModel):
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+@app.post("/zones")
+def add_forbidden_zone(zone: ForbiddenZone):
+    if _pipeline is None:
+        raise HTTPException(503)
+    import numpy as np
+    _pipeline.anomaly.forbidden_zones.append(
+        np.array([zone.x1, zone.y1, zone.x2, zone.y2], dtype=np.float32)
+    )
+    return {"zones": len(_pipeline.anomaly.forbidden_zones)}
+
+
+@app.delete("/zones")
+def clear_zones():
+    if _pipeline:
+        _pipeline.anomaly.forbidden_zones.clear()
+    return {"zones": 0}
+
+
+@app.post("/pipeline/reset")
+def reset_pipeline():
+    if _pipeline:
+        _pipeline.tracker.reset()
+    return {"reset": True}
+
+
+# ──────────────────────────────────────────────
+# WebSocket endpoint
+# ──────────────────────────────────────────────
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    _ws_clients.add(ws)
+    logger.info(f"WS client connected. Total: {len(_ws_clients)}")
+    try:
+        # Send initial state
+        if _latest_packet is not None:
+            await ws.send_text(json.dumps(_packet_to_json(_latest_packet)))
+        # Keep alive — receive messages (e.g. zone updates)
+        while True:
+            try:
+                msg = await asyncio.wait_for(ws.receive_text(), timeout=30.0)
+                cmd = json.loads(msg)
+                await _handle_ws_command(ws, cmd)
+            except asyncio.TimeoutError:
+                await ws.send_text(json.dumps({"type": "ping"}))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _ws_clients.discard(ws)
+        logger.info(f"WS client disconnected. Total: {len(_ws_clients)}")
+
+
+async def _handle_ws_command(ws: WebSocket, cmd: dict):
+    action = cmd.get("action")
+    if action == "add_zone":
+        if _pipeline:
+            import numpy as np
+            z = cmd.get("zone", [])
+            if len(z) == 4:
+                _pipeline.anomaly.forbidden_zones.append(np.array(z, dtype=np.float32))
+        await ws.send_text(json.dumps({"type": "ack", "action": "add_zone"}))
+    elif action == "clear_zones":
+        if _pipeline:
+            _pipeline.anomaly.forbidden_zones.clear()
+        await ws.send_text(json.dumps({"type": "ack", "action": "clear_zones"}))
+    elif action == "reset_tracks":
+        if _pipeline:
+            _pipeline.tracker.reset()
+        await ws.send_text(json.dumps({"type": "ack", "action": "reset_tracks"}))
+    elif action == "get_stats":
+        stats = _pipeline.get_stats() if _pipeline else {}
+        await ws.send_text(json.dumps({"type": "stats", **stats}))
+
+
+# ──────────────────────────────────────────────
+# MJPEG stream endpoint (for browser preview)
+# ──────────────────────────────────────────────
+
+async def _mjpeg_generator():
+    while True:
+        if _latest_packet is not None and _pipeline is not None:
+            vis = _pipeline.visualize(_latest_packet)
+            _, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            yield (
+                b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                + buf.tobytes()
+                + b"\r\n"
+            )
+        await asyncio.sleep(1 / 25)  # ~25 FPS stream
+
+
+@app.get("/stream/mjpeg")
+async def mjpeg_stream():
+    return StreamingResponse(
+        _mjpeg_generator(),
+        media_type="multipart/x-mixed-replace;boundary=frame",
+    )
+
+
+# ──────────────────────────────────────────────
+# Entry point
+# ──────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "api.server:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=False,
+        workers=1,
+        loop="uvloop",
+    )
+</file>
+
+<file path="configs/config.yaml">
+# OmniTrack Configuration
+# configs/config.yaml
+
+system:
+  device: "cuda"               # auto-falls back to "cpu" if CUDA missing
+  half_precision: false        # FP16 inference
+  num_workers: 4
+  seed: 42
+  log_level: "INFO"
+  output_dir: "outputs"
+
+camera:
+  source:  'E:\Computer science\python\Computer Vision\Youssef''work\Omni track\test_video.f399.mp4'                 # 0=default webcam, or path/RTSP URL string
+  width: 1280                  # webcam-friendly default
+  height: 720
+  fps: 30
+  buffer_size: 2
+
+detection:
+  model: "yolov10x"            # yolov10n/s/m/b/l/x or rtdetr-l/x
+  weights: "models/yolov10x.pt"
+  conf_threshold: 0.35
+  iou_threshold: 0.45
+  max_det: 300
+  input_size: 640
+  classes: null                # null = all COCO classes
+  # Open-vocabulary (CLIP) settings — off by default (needs CLIP install)
+  use_open_vocab: true
+  clip_model: "ViT-L/14"
+  open_vocab_classes: ["person wearing a ski mask", "person in a black hoodie", "store customer", "person looking at phones"]
+  clip_threshold: 0.2
+
+tracking:
+  algorithm: "bytetrack"       # bytetrack or strongsort
+  # ByteTrack params
+  track_thresh: 0.2
+  track_buffer: 30             # frames to keep lost tracks
+  match_thresh: 0.8
+  # Re-identification — disabled by default because the OSNet weights
+  # are not shipped with the repo. Random-init ReID *hurts* tracking,
+  # so we leave it off until you supply real weights.
+  use_reid: false
+  reid_weights: "models/osnet_x1_0.pth"
+  reid_threshold: 0.4
+  reid_input_size: [256, 128]
+  max_reid_distance: 0.6
+
+depth:
+  # Depth estimation is heavy and requires `transformers` to be installed
+  # for the HuggingFace Depth-Anything-v2 backend (or torch.hub MiDaS as
+  # a fallback). Disabled by default so the pipeline runs out-of-the-box
+  # without extra deps. Flip to `true` once you've installed transformers
+  # to enable monocular 3D fusion.
+  enabled: false
+  model: "depth-anything-v2-small"
+  weights: "models/depth_anything_v2_vits.pth"
+  input_size: 518
+  metric_depth: false
+  camera_intrinsics:
+    fx: 1050.0
+    fy: 1050.0
+    cx: 640.0
+    cy: 360.0
+
+anomaly:
+  enabled: true
+  model_weights: "models/anomaly_transformer.pth"
+  history_len: 60              # frames of track history to consider
+  feature_dim: 256
+  num_heads: 8
+  num_layers: 4
+  # Event rules
+  loitering_threshold_s: 5.0   # seconds stationary to trigger
+  crowd_density_threshold: 0.15
+  speed_anomaly_sigma: 3.0     # std deviations from mean track speed
+  forbidden_zones: []
+
+engine:
+  use_tensorrt: false
+  trt_workspace_mb: 4096
+  trt_precision: "fp16"
+  trt_cache_dir: "models/trt_cache"
+  async_pipeline: true
+  pipeline_buffer: 3
+
+api:
+  host: "0.0.0.0"
+  port: 8000
+  ws_port: 8001
+  cors_origins: ["http://localhost:3000", "http://localhost:5173"]
+  max_connections: 50
+  broadcast_fps: 30
+  auth_token: null
+
+dashboard:
+  enabled: true
+  port: 5173
+  heatmap_decay: 0.98
+  trajectory_max_age: 300
+  alert_retention_s: 3600
+</file>
+
+<file path="depth/__init__.py">
+
+</file>
+
+<file path="depth/estimator.py">
+"""
+OmniTrack Depth Module
+Monocular depth estimation via Depth Anything v2.
+Fuses depth maps with track bounding boxes for metric 3D trajectory estimation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from loguru import logger
+
+from tracking.tracker import Track, Track3D
+
+
+# ──────────────────────────────────────────────
+# Camera model
+# ──────────────────────────────────────────────
+
+@dataclass
+class CameraIntrinsics:
+    fx: float = 1050.0
+    fy: float = 1050.0
+    cx: float = 960.0
+    cy: float = 540.0
+    width: int = 1920
+    height: int = 1080
+
+    def pixel_to_camera(self, u: float, v: float, depth: float) -> Tuple[float, float, float]:
+        """Project pixel (u,v) with depth to camera-space (X,Y,Z)."""
+        X = (u - self.cx) * depth / self.fx
+        Y = (v - self.cy) * depth / self.fy
+        return X, Y, depth
+
+
+# ──────────────────────────────────────────────
+# Depth Anything v2 (ViT backbone, custom head)
+# ──────────────────────────────────────────────
+
+class DPTHead(nn.Module):
+    """Dense Prediction Transformer head for depth output."""
+
+    def __init__(self, in_channels: int = 1024, features: int = 256):
+        super().__init__()
+        self.projects = nn.ModuleList([
+            nn.Conv2d(in_channels, features, 1) for _ in range(4)
+        ])
+        self.resize_layers = nn.ModuleList([
+            nn.ConvTranspose2d(features, features, 4, stride=4),
+            nn.ConvTranspose2d(features, features, 2, stride=2),
+            nn.Identity(),
+            nn.Conv2d(features, features, 3, stride=2, padding=1),
+        ])
+        self.scratch = nn.Sequential(
+            nn.Conv2d(features * 4, features * 2, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(features * 2, features, 3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(features, 1, 1),
+            nn.ReLU(),
+        )
+
+    def forward(self, features: List[torch.Tensor], patch_h: int, patch_w: int) -> torch.Tensor:
+        outs = []
+        for i, (f, proj, resize) in enumerate(zip(features, self.projects, self.resize_layers)):
+            x = proj(f)
+            x = resize(x)
+            outs.append(x)
+        # Upsample all to match first resolution
+        target_h, target_w = outs[0].shape[-2], outs[0].shape[-1]
+        outs = [F.interpolate(o, (target_h, target_w), mode="bilinear", align_corners=False) for o in outs]
+        x = torch.cat(outs, dim=1)
+        return self.scratch(x)
+
+
+class DepthAnythingV2(nn.Module):
+    """
+    Depth Anything v2 model wrapper.
+    Loads from HuggingFace or local checkpoint.
+    """
+
+    def __init__(self, model_size: str = "large"):
+        super().__init__()
+        self.model_size = model_size
+        self._model = None
+
+    def load(self, weights_path: Optional[str] = None, device: str = "cuda"):
+        """Load from HuggingFace or local file."""
+        try:
+            from transformers import AutoModelForDepthEstimation, AutoImageProcessor
+            hf_name = {
+                "small": "depth-anything/Depth-Anything-V2-Small-hf",
+                "base":  "depth-anything/Depth-Anything-V2-Base-hf",
+                "large": "depth-anything/Depth-Anything-V2-Large-hf",
+            }.get(self.model_size, "depth-anything/Depth-Anything-V2-Large-hf")
+
+            logger.info(f"Loading Depth Anything v2 ({self.model_size}) from HuggingFace: {hf_name}")
+            self._processor = AutoImageProcessor.from_pretrained(hf_name)
+            self._model = AutoModelForDepthEstimation.from_pretrained(hf_name).to(device)
+            self._model.eval()
+            self._hf_mode = True
+            logger.success("Depth Anything v2 loaded (HuggingFace mode)")
+        except Exception as e:
+            logger.warning(f"HuggingFace load failed: {e}. Falling back to local MiDaS.")
+            self._load_midas_fallback(device)
+
+    def _load_midas_fallback(self, device: str):
+        """Fallback to torch.hub MiDaS if HuggingFace unavailable."""
+        try:
+            # trust_repo=True avoids the interactive y/N prompt that
+            # would otherwise hang the pipeline on first run.
+            self._model = torch.hub.load(
+                "intel-isl/MiDaS", "MiDaS_small", trust_repo=True
+            )
+            self._model.to(device).eval()
+            midas_transforms = torch.hub.load(
+                "intel-isl/MiDaS", "transforms", trust_repo=True
+            )
+            self._transform = midas_transforms.small_transform
+            self._hf_mode = False
+            logger.success("MiDaS fallback depth model loaded")
+        except Exception as e2:
+            logger.warning(
+                f"MiDaS fallback also failed ({e2}). Depth estimation will be disabled."
+            )
+            self._model = None
+            self._hf_mode = False
+
+    def forward(self, frame_rgb: np.ndarray, device: str = "cuda") -> Optional[np.ndarray]:
+        """
+        frame_rgb: HxWxC RGB uint8
+        Returns: HxW float32 depth map (arbitrary scale for relative; meters if metric)
+        """
+        if self._model is None:
+            return None
+
+        from PIL import Image as PILImage
+        import torch
+
+        if self._hf_mode:
+            pil = PILImage.fromarray(frame_rgb)
+            inputs = self._processor(images=pil, return_tensors="pt")
+            inputs = {k: v.to(device) for k, v in inputs.items()}
+            with torch.inference_mode():
+                outputs = self._model(**inputs)
+                depth = outputs.predicted_depth  # (1, H', W')
+            depth_np = depth.squeeze().cpu().numpy()
+            depth_np = (depth_np - depth_np.min()) / (depth_np.max() - depth_np.min() + 1e-8)
+            return depth_np.astype(np.float32)
+        else:
+            import cv2
+            input_batch = self._transform(frame_rgb).to(device)
+            with torch.inference_mode():
+                pred = self._model(input_batch)
+                pred = F.interpolate(
+                    pred.unsqueeze(1),
+                    size=frame_rgb.shape[:2],
+                    mode="bicubic",
+                    align_corners=False,
+                ).squeeze()
+            d = pred.cpu().numpy()
+            d = (d - d.min()) / (d.max() - d.min() + 1e-8)
+            return d.astype(np.float32)
+
+
+# ──────────────────────────────────────────────
+# Depth Estimator
+# ──────────────────────────────────────────────
+
+class DepthEstimator:
+    """
+    Wraps Depth Anything v2 and provides:
+    - Per-frame depth map estimation
+    - Bbox-to-depth sampling (median of lower-body region)
+    - 3D position estimation from camera intrinsics
+    - Velocity estimation from successive 3D positions
+    """
+
+    def __init__(self, cfg: dict, device: str = "cuda"):
+        self.cfg = cfg
+        self.device = device
+        self.enabled = cfg.get("enabled", True)
+        self._dav2: Optional[DepthAnythingV2] = None
+
+        if not self.enabled:
+            logger.info("Depth estimation disabled in config")
+            return
+
+        model_size = cfg.get("model", "depth-anything-v2-large")
+        size = "large" if "large" in model_size else ("base" if "base" in model_size else "small")
+
+        try:
+            self._dav2 = DepthAnythingV2(model_size=size)
+            self._dav2.load(
+                weights_path=cfg.get("weights"),
+                device=device,
+            )
+            if self._dav2._model is None:
+                # Loader couldn't get a model — disable gracefully.
+                logger.warning("Depth model could not be loaded — depth disabled.")
+                self.enabled = False
+        except Exception as e:
+            logger.warning(f"Depth model init failed ({e}) — depth disabled.")
+            self.enabled = False
+            self._dav2 = None
+
+        intr_cfg = cfg.get("camera_intrinsics", {})
+        self.intrinsics = CameraIntrinsics(
+            fx=intr_cfg.get("fx", 1050.0),
+            fy=intr_cfg.get("fy", 1050.0),
+            cx=intr_cfg.get("cx", 960.0),
+            cy=intr_cfg.get("cy", 540.0),
+        )
+
+        self._metric_depth = cfg.get("metric_depth", False)
+        self._scale_factor = 10.0  # heuristic for relative→metric scaling
+
+        # Track 3D history for velocity estimation
+        self._track_3d_prev: Dict[int, Track3D] = {}
+
+        logger.success(f"DepthEstimator ready (enabled={self.enabled})")
+
+    def estimate(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
+        """Return HxW depth map from a BGR frame, or None on failure."""
+        if not self.enabled or self._dav2 is None or self._dav2._model is None:
+            return None
+        try:
+            frame_rgb = frame_bgr[:, :, ::-1]
+            return self._dav2(frame_rgb, self.device)
+        except Exception as e:
+            logger.warning(f"Depth estimation failed (disabling for this frame): {e}")
+            return None
+
+    def sample_depth_for_bbox(
+        self,
+        depth_map: np.ndarray,
+        bbox: np.ndarray,
+        region: str = "lower_body",
+    ) -> float:
+        """
+        Sample depth within a bounding box.
+        region: 'center' | 'lower_body' | 'full'
+        Lower body is more reliable for people (less self-occlusion).
+        """
+        h, w = depth_map.shape
+        x1, y1, x2, y2 = bbox.astype(int)
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+
+        if x2 <= x1 or y2 <= y1:
+            return 0.0
+
+        box_h = y2 - y1
+        if region == "lower_body":
+            sample_y1 = y1 + int(box_h * 0.5)
+            sample_y2 = y1 + int(box_h * 0.8)
+        elif region == "center":
+            cy = (y1 + y2) // 2
+            cx = (x1 + x2) // 2
+            pad = max(5, min(box_h // 6, 20))
+            sample_y1 = cy - pad
+            sample_y2 = cy + pad
+            x1 = cx - pad
+            x2 = cx + pad
+        else:
+            sample_y1, sample_y2 = y1, y2
+
+        sample_y1 = max(0, min(h, sample_y1))
+        sample_y2 = max(0, min(h, sample_y2))
+        x1 = max(0, min(w, x1))
+        x2 = max(0, min(w, x2))
+
+        region_depth = depth_map[sample_y1:sample_y2, x1:x2]
+        if region_depth.size == 0:
+            return 0.0
+
+        # Use median for robustness (not mean)
+        return float(np.median(region_depth))
+
+    def depth_to_metric(self, relative_depth: float) -> float:
+        """Convert normalized [0,1] depth to approximate meters."""
+        if self._metric_depth:
+            return relative_depth  # Already in meters
+        # Heuristic: invert (far=0, close=1 in relative) and scale
+        inverted = 1.0 - relative_depth
+        return inverted * self._scale_factor + 0.5  # 0.5m..10.5m range
+
+    def estimate_3d(
+        self,
+        track: Track,
+        depth_map: np.ndarray,
+        frame_id: int,
+    ) -> Track3D:
+        """Estimate 3D position and velocity for a track."""
+        cx, cy = track.center
+        d_rel = self.sample_depth_for_bbox(depth_map, track.bbox)
+        d_metric = self.depth_to_metric(d_rel)
+
+        X, Y, Z = self.intrinsics.pixel_to_camera(cx, cy, d_metric)
+
+        # Velocity from finite difference
+        vx, vy, vz = 0.0, 0.0, 0.0
+        prev = self._track_3d_prev.get(track.track_id)
+        if prev is not None:
+            vx = X - prev.x
+            vy = Y - prev.y
+            vz = Z - prev.z
+
+        pos3d = Track3D(x=X, y=Y, z=Z, vx=vx, vy=vy, vz=vz)
+        self._track_3d_prev[track.track_id] = pos3d
+        return pos3d
+
+    def fuse_tracks_3d(
+        self,
+        tracks: List[Track],
+        depth_map: Optional[np.ndarray],
+        frame_id: int,
+    ) -> List[Track]:
+        """Attach 3D positions to all active tracks."""
+        if depth_map is None or not self.enabled:
+            return tracks
+        for track in tracks:
+            track.pos3d = self.estimate_3d(track, depth_map, frame_id)
+        return tracks
+</file>
+
+<file path="detection/__init__.py">
+# detection/__init__.py
+from detection.detector import Detector, Detection, DetectionResult, COCO_NAMES
+</file>
+
+<file path="detection/detector.py">
+"""
+OmniTrack Detection Module
+Supports YOLOv10, RT-DETRv2, and open-vocabulary detection via CLIP.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from loguru import logger
+
+try:
+    from ultralytics import YOLO
+except ImportError:
+    YOLO = None
+
+try:
+    from transformers import AutoImageProcessor, RTDetrForObjectDetection
+except ImportError:
+    RTDetrForObjectDetection = None
+    AutoImageProcessor = None
+
+try:
+    import clip  # openai-clip, optional
+except ImportError:
+    clip = None
+
+
+# ──────────────────────────────────────────────
+# Data types
+# ──────────────────────────────────────────────
+
+@dataclass
+class Detection:
+    """Single detection result."""
+    bbox: np.ndarray            # [x1, y1, x2, y2] absolute pixels
+    confidence: float
+    class_id: int
+    class_name: str
+    clip_features: Optional[np.ndarray] = None  # (512,) CLIP embedding if enabled
+
+    @property
+    def area(self) -> float:
+        w = self.bbox[2] - self.bbox[0]
+        h = self.bbox[3] - self.bbox[1]
+        return float(w * h)
+
+    @property
+    def center(self) -> Tuple[float, float]:
+        return (
+            float((self.bbox[0] + self.bbox[2]) / 2),
+            float((self.bbox[1] + self.bbox[3]) / 2),
+        )
+
+    @property
+    def tlwh(self) -> np.ndarray:
+        """[top-left-x, top-left-y, width, height]"""
+        x1, y1, x2, y2 = self.bbox
+        return np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32)
+
+
+@dataclass
+class DetectionResult:
+    """Batch detection result for one frame."""
+    detections: List[Detection] = field(default_factory=list)
+    frame_id: int = 0
+    timestamp: float = 0.0
+    inference_ms: float = 0.0
+
+    def filter_by_class(self, class_ids: List[int]) -> "DetectionResult":
+        filtered = [d for d in self.detections if d.class_id in class_ids]
+        return DetectionResult(filtered, self.frame_id, self.timestamp, self.inference_ms)
+
+    def filter_by_conf(self, threshold: float) -> "DetectionResult":
+        filtered = [d for d in self.detections if d.confidence >= threshold]
+        return DetectionResult(filtered, self.frame_id, self.timestamp, self.inference_ms)
+
+
+# ──────────────────────────────────────────────
+# COCO class names
+# ──────────────────────────────────────────────
+
+COCO_NAMES = [
+    "person","bicycle","car","motorcycle","airplane","bus","train","truck","boat",
+    "traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat",
+    "dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack",
+    "umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball",
+    "kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket",
+    "bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+    "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair",
+    "couch","potted plant","bed","dining table","toilet","tv","laptop","mouse",
+    "remote","keyboard","cell phone","microwave","oven","toaster","sink","refrigerator",
+    "book","clock","vase","scissors","teddy bear","hair drier","toothbrush",
+]
+
+
+# ──────────────────────────────────────────────
+# Open-vocabulary CLIP head
+# ──────────────────────────────────────────────
+
+class CLIPHead:
+    """
+    Open-vocabulary classifier that re-scores or replaces detector class labels
+    using CLIP text/image similarity.
+    """
+
+    def __init__(self, model_name: str, class_names: List[str], device: str = "cuda"):
+        if clip is None:
+            raise ImportError("openai-clip not installed. pip install git+https://github.com/openai/CLIP.git")
+        self.device = device
+        self.model, self.preprocess = clip.load(model_name, device=device)
+        self.model.eval()
+        self.class_names = class_names
+        self.text_features = self._encode_texts(class_names)
+        logger.info(f"CLIPHead initialized with {len(class_names)} classes on {device}")
+
+    @torch.no_grad()
+    def _encode_texts(self, texts: List[str]) -> torch.Tensor:
+        tokens = clip.tokenize(texts).to(self.device)
+        feats = self.model.encode_text(tokens)
+        return F.normalize(feats, dim=-1)
+
+    @torch.no_grad()
+    def classify_crops(
+        self,
+        image: np.ndarray,
+        bboxes: np.ndarray,
+        threshold: float = 0.25,
+    ) -> Tuple[List[int], List[str], List[float], np.ndarray]:
+        """
+        image: HxWxC BGR uint8
+        bboxes: Nx4 [x1,y1,x2,y2]
+        Returns: class_ids, class_names, scores, image_features (Nx512)
+        """
+        from PIL import Image as PILImage
+
+        img_rgb = image[:, :, ::-1]
+        pil_img = PILImage.fromarray(img_rgb)
+
+        crops = []
+        for x1, y1, x2, y2 in bboxes.astype(int):
+            crop = pil_img.crop((
+                max(0, x1), max(0, y1),
+                min(pil_img.width, x2), min(pil_img.height, y2)
+            ))
+            crops.append(self.preprocess(crop))
+
+        if not crops:
+            return [], [], [], np.zeros((0, 512))
+
+        batch = torch.stack(crops).to(self.device)
+        img_feats = self.model.encode_image(batch)
+        img_feats = F.normalize(img_feats, dim=-1)
+
+        # cosine similarity matrix: N_crops x N_classes
+        sims = (img_feats @ self.text_features.T).float()
+        probs = sims.softmax(dim=-1)
+
+        best_scores, best_ids = probs.max(dim=-1)
+        best_scores = best_scores.cpu().numpy()
+        best_ids = best_ids.cpu().numpy()
+        img_feats_np = img_feats.float().cpu().numpy()
+
+        class_ids, class_names_out, scores = [], [], []
+        for i, (cid, score) in enumerate(zip(best_ids, best_scores)):
+            if score >= threshold:
+                class_ids.append(int(cid))
+                class_names_out.append(self.class_names[int(cid)])
+                scores.append(float(score))
+            else:
+                class_ids.append(-1)
+                class_names_out.append("unknown")
+                scores.append(float(score))
+
+        return class_ids, class_names_out, scores, img_feats_np
+
+
+# ──────────────────────────────────────────────
+# YOLOv10 Detector
+# ──────────────────────────────────────────────
+
+class YOLOv10Detector:
+    """YOLOv10 detector via Ultralytics."""
+
+    def __init__(self, cfg: dict, device: str = "cuda"):
+        if YOLO is None:
+            raise ImportError("ultralytics not installed. pip install ultralytics")
+        self.cfg = cfg
+        self.device = device
+        weights = cfg.get("weights", "yolov10x.pt")
+        logger.info(f"Loading YOLOv10 from {weights}")
+        self.model = YOLO(weights)
+        try:
+            self.model.to(device)
+        except Exception as e:
+            logger.warning(f"Could not move YOLO to {device} ({e}); falling back to CPU.")
+            self.device = "cpu"
+            self.model.to("cpu")
+        # half_precision disabled - causes dtype mismatch on some torch versions
+        # if cfg.get("half_precision", True) and device == "cuda":
+        #     self.model.model.half()
+        self.conf = cfg.get("conf_threshold", 0.35)
+        self.iou = cfg.get("iou_threshold", 0.45)
+        self.imgsz = cfg.get("input_size", 640)
+        self.max_det = cfg.get("max_det", 300)
+        self.classes = cfg.get("classes", None)
+        logger.success("YOLOv10Detector ready")
+
+    @torch.inference_mode()
+    def detect(self, frame: np.ndarray, frame_id: int = 0) -> DetectionResult:
+        t0 = time.perf_counter()
+        results = self.model.predict(
+            frame,
+            conf=self.conf,
+            iou=self.iou,
+            imgsz=self.imgsz,
+            max_det=self.max_det,
+            classes=self.classes,
+            verbose=False,
+            device=self.device,
+        )
+        dt = (time.perf_counter() - t0) * 1000
+
+        detections = []
+        for r in results:
+            boxes = r.boxes
+            if boxes is None or len(boxes) == 0:
+                continue
+            xyxy = boxes.xyxy.cpu().numpy()
+            confs = boxes.conf.cpu().numpy()
+            cls_ids = boxes.cls.cpu().numpy().astype(int)
+            for i in range(len(xyxy)):
+                cid = int(cls_ids[i])
+                detections.append(Detection(
+                    bbox=xyxy[i],
+                    confidence=float(confs[i]),
+                    class_id=cid,
+                    class_name=COCO_NAMES[cid] if cid < len(COCO_NAMES) else str(cid),
+                ))
+
+        return DetectionResult(
+            detections=detections,
+            frame_id=frame_id,
+            timestamp=time.time(),
+            inference_ms=dt,
+        )
+
+
+# ──────────────────────────────────────────────
+# RT-DETRv2 Detector
+# ──────────────────────────────────────────────
+
+class RTDETRv2Detector:
+    """RT-DETRv2 via HuggingFace Transformers."""
+
+    def __init__(self, cfg: dict, device: str = "cuda"):
+        if RTDetrForObjectDetection is None:
+            raise ImportError("transformers not installed.")
+        model_name = cfg.get("weights", "PekingU/rtdetr_v2_r101vd")
+        logger.info(f"Loading RT-DETRv2 from {model_name}")
+        self.processor = AutoImageProcessor.from_pretrained(model_name)
+        self.model = RTDetrForObjectDetection.from_pretrained(model_name).to(device)
+        self.model.eval()
+        if cfg.get("half_precision", True) and device == "cuda":
+            self.model.half()
+        self.device = device
+        self.conf = cfg.get("conf_threshold", 0.35)
+        self.id2label = self.model.config.id2label
+        logger.success("RTDETRv2Detector ready")
+
+    @torch.inference_mode()
+    def detect(self, frame: np.ndarray, frame_id: int = 0) -> DetectionResult:
+        from PIL import Image as PILImage
+
+        t0 = time.perf_counter()
+        img_rgb = frame[:, :, ::-1]
+        pil_img = PILImage.fromarray(img_rgb)
+        h, w = frame.shape[:2]
+
+        inputs = self.processor(images=pil_img, return_tensors="pt")
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        if next(self.model.parameters()).dtype == torch.float16:
+            inputs = {k: v.half() if v.dtype == torch.float32 else v for k, v in inputs.items()}
+
+        outputs = self.model(**inputs)
+        results = self.processor.post_process_object_detection(
+            outputs,
+            threshold=self.conf,
+            target_sizes=[(h, w)],
+        )[0]
+
+        dt = (time.perf_counter() - t0) * 1000
+
+        detections = []
+        for score, label, box in zip(
+            results["scores"].cpu().numpy(),
+            results["labels"].cpu().numpy(),
+            results["boxes"].cpu().numpy(),
+        ):
+            x1, y1, x2, y2 = box
+            cid = int(label)
+            detections.append(Detection(
+                bbox=np.array([x1, y1, x2, y2], dtype=np.float32),
+                confidence=float(score),
+                class_id=cid,
+                class_name=self.id2label.get(cid, str(cid)),
+            ))
+
+        return DetectionResult(
+            detections=detections,
+            frame_id=frame_id,
+            timestamp=time.time(),
+            inference_ms=dt,
+        )
+
+
+# ──────────────────────────────────────────────
+# Unified Detector Factory
+# ──────────────────────────────────────────────
+
+class Detector:
+    """
+    Unified detection interface.
+    Wraps YOLOv10 or RT-DETRv2, with optional CLIP open-vocabulary head.
+    """
+
+    def __init__(self, cfg: dict, device: str = "cuda"):
+        self.cfg = cfg
+        self.device = device
+        model_name = cfg.get("model", "yolov10x")
+
+        if model_name.startswith("rtdetr"):
+            self._detector = RTDETRv2Detector(cfg, device)
+        else:
+            self._detector = YOLOv10Detector(cfg, device)
+
+        self._clip_head: Optional[CLIPHead] = None
+        if cfg.get("use_open_vocab", False):
+            self._clip_head = CLIPHead(
+                model_name=cfg.get("clip_model", "ViT-L/14"),
+                class_names=cfg.get("open_vocab_classes", COCO_NAMES[:80]),
+                device=device,
+            )
+
+        self._frame_id = 0
+        logger.info(f"Detector ready: {model_name} | open_vocab={cfg.get('use_open_vocab', False)}")
+
+    def detect(self, frame: np.ndarray) -> DetectionResult:
+        self._frame_id += 1
+        result = self._detector.detect(frame, self._frame_id)
+
+        # Optionally re-label with CLIP
+        if self._clip_head is not None and result.detections:
+            bboxes = np.stack([d.bbox for d in result.detections])
+            threshold = self.cfg.get("clip_threshold", 0.25)
+            class_ids, class_names, scores, feats = self._clip_head.classify_crops(
+                frame, bboxes, threshold
+            )
+            for i, det in enumerate(result.detections):
+                det.class_id = class_ids[i]
+                det.class_name = class_names[i]
+                det.confidence = scores[i]
+                det.clip_features = feats[i]
+
+        return result
+
+    def warmup(self, n: int = 3):
+        """Run dummy inference to warm CUDA/TRT kernels.
+
+        On CPU there are no kernels to warm and each dummy YOLO inference
+        takes ~1-2s, so we skip warmup entirely on CPU. This means the
+        pipeline starts producing real frames immediately rather than
+        burning the first few seconds on dummy inputs.
+        """
+        if str(self.device).startswith("cpu"):
+            logger.info("Skipping detector warmup on CPU.")
+            return
+        logger.info(f"Warming up detector ({n} iterations)...")
+        dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+        for _ in range(n):
+            self.detect(dummy)
+        logger.success("Detector warmup complete")
+</file>
+
+<file path="docker/docker-compose.yml">
+version: "3.9"
+
+services:
+
+  omnitrack-api:
+    image: omnitrack:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      - OMNITRACK_CONFIG=/app/configs/config.yaml
+    volumes:
+      - ../models:/app/models
+      - ../configs:/app/configs
+      - ../outputs:/app/outputs
+    ports:
+      - "8000:8000"
+    devices:
+      - /dev/video0:/dev/video0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  omnitrack-dashboard:
+    image: omnitrack-dashboard:latest
+    build:
+      context: ../frontend
+      dockerfile: ../docker/Dockerfile.frontend
+    ports:
+      - "5173:80"
+    environment:
+      - VITE_API_URL=http://localhost:8000
+      - VITE_WS_URL=ws://localhost:8000/ws
+    depends_on:
+      omnitrack-api:
+        condition: service_healthy
+    restart: unless-stopped
+</file>
+
+<file path="docker/Dockerfile">
+# OmniTrack Backend Dockerfile
+# Base: CUDA 12.2 + cuDNN 8 + Ubuntu 22.04
+FROM nvcr.io/nvidia/cuda:12.2.0-cudnn8-devel-ubuntu22.04
+
+# System dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 python3.11-dev python3-pip \
+    libgl1-mesa-glx libglib2.0-0 libsm6 libxrender1 libxext6 \
+    libv4l-dev v4l-utils \
+    curl wget git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN ln -sf /usr/bin/python3.11 /usr/bin/python3 && \
+    ln -sf /usr/bin/python3 /usr/bin/python
+
+WORKDIR /app
+
+# Python deps
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir torch torchvision torchaudio \
+        --index-url https://download.pytorch.org/whl/cu121 && \
+    pip install --no-cache-dir -r requirements.txt
+
+# Copy source
+COPY . .
+
+# Create output dirs
+RUN mkdir -p models outputs data/tracks
+
+EXPOSE 8000
+
+CMD ["uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--workers", "1", "--loop", "uvloop"]
+</file>
+
+<file path="docker/Dockerfile.frontend">
+# OmniTrack Dashboard Dockerfile
+FROM node:20-alpine AS builder
+WORKDIR /app
+COPY package.json ./
+RUN npm install
+COPY . .
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=builder /app/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
+</file>
+
+<file path="engine/__init__.py">
+
+</file>
+
+<file path="engine/pipeline.py">
+"""
+OmniTrack Inference Engine
+Async pipeline: capture → detect → track → depth → anomaly → publish
+Targets < 16ms end-to-end latency on RTX 3090+/A100.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from queue import Empty, Queue
+from typing import Callable, Dict, List, Optional
+
+import cv2
+import numpy as np
+from loguru import logger
+
+from anomaly.detector import Alert, AnomalyDetector
+from depth.estimator import DepthEstimator
+from detection.detector import Detection, DetectionResult, Detector
+from tracking.tracker import ByteTracker, Track
+
+
+# ──────────────────────────────────────────────
+# Frame packet
+# ──────────────────────────────────────────────
+
+@dataclass
+class FramePacket:
+    """Data container flowing through the pipeline."""
+    frame_id: int
+    frame: np.ndarray               # BGR uint8
+    timestamp: float = 0.0
+
+    # Stage outputs
+    detections: Optional[DetectionResult] = None
+    tracks: List[Track] = field(default_factory=list)
+    depth_map: Optional[np.ndarray] = None
+    alerts: List[Alert] = field(default_factory=list)
+    anomaly_scores: Dict[int, float] = field(default_factory=dict)
+
+    # Timing
+    t_capture: float = 0.0
+    t_detect: float = 0.0
+    t_track: float = 0.0
+    t_depth: float = 0.0
+    t_anomaly: float = 0.0
+    t_total: float = 0.0
+
+    def latency_ms(self) -> Dict[str, float]:
+        return {
+            "detect_ms": round(self.t_detect * 1000, 2),
+            "track_ms": round(self.t_track * 1000, 2),
+            "depth_ms": round(self.t_depth * 1000, 2),
+            "anomaly_ms": round(self.t_anomaly * 1000, 2),
+            "total_ms": round(self.t_total * 1000, 2),
+        }
+
+
+# ──────────────────────────────────────────────
+# Video capture (separate thread)
+# ──────────────────────────────────────────────
+
+class CaptureThread(threading.Thread):
+    """
+    Dedicated thread for camera/video capture.
+    Drops frames if downstream is slower (non-blocking queue with maxsize=2).
+    """
+
+    def __init__(self, source, cfg: dict):
+        super().__init__(daemon=True)
+        self.source = source
+        self.cfg = cfg
+        self.queue: Queue = Queue(maxsize=cfg.get("buffer_size", 2))
+        self._stop_event = threading.Event()
+        self._frame_id = 0
+        self.cap: Optional[cv2.VideoCapture] = None
+        # Signals that the capture is working (or failed).
+        self.opened = False
+        self.error: Optional[str] = None
+
+    def run(self):
+        # On some platforms (notably Windows) a non-DSHOW backend can be
+        # very slow to open a webcam. Let OpenCV pick the best backend.
+        self.cap = cv2.VideoCapture(self.source)
+
+        if not self.cap.isOpened():
+            msg = f"Cannot open source: {self.source}"
+            logger.error(msg)
+            self.error = msg
+            return
+
+        self.opened = True
+
+        # For webcams (integer source) try to set a sensible resolution,
+        # but don't fail if the webcam ignores us — most do.
+        is_webcam = isinstance(self.source, int)
+        if is_webcam:
+            W = self.cfg.get("width", 1280)
+            H = self.cfg.get("height", 720)
+            fps = self.cfg.get("fps", 30)
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
+            self.cap.set(cv2.CAP_PROP_FPS, fps)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        actual_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        actual_fps = self.cap.get(cv2.CAP_PROP_FPS) or 0
+        logger.info(
+            f"Capture thread started: {self.source} @ {actual_w}x{actual_h} {actual_fps:.1f}fps"
+        )
+
+        while not self._stop_event.is_set():
+            ret, frame = self.cap.read()
+            if not ret:
+                # End of video file -> rewind and loop. For webcam/RTSP we
+                # just keep trying.
+                if not is_webcam:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                time.sleep(0.01)
+                continue
+
+            self._frame_id += 1
+            packet = FramePacket(
+                frame_id=self._frame_id,
+                frame=frame,
+                timestamp=time.time(),
+                t_capture=time.time(),
+            )
+            try:
+                # Drop the oldest frame if downstream is slower so we
+                # always work on the most recent frame (real-time).
+                if self.queue.full():
+                    try:
+                        self.queue.get_nowait()
+                    except Empty:
+                        pass
+                self.queue.put_nowait(packet)
+            except Exception:
+                pass
+
+        self.cap.release()
+        logger.info("Capture thread stopped")
+
+    def stop(self):
+        self._stop_event.set()
+
+    def get_frame(self, timeout: float = 0.1) -> Optional[FramePacket]:
+        try:
+            return self.queue.get(timeout=timeout)
+        except Empty:
+            return None
+
+
+# ──────────────────────────────────────────────
+# TensorRT optimizer (optional)
+# ──────────────────────────────────────────────
+
+def optimize_with_tensorrt(
+    onnx_path: str,
+    trt_path: str,
+    precision: str = "fp16",
+    workspace_mb: int = 4096,
+) -> bool:
+    """
+    Convert ONNX model to TensorRT engine.
+    Returns True on success.
+    """
+    try:
+        import tensorrt as trt
+        logger.info(f"Building TRT engine: {onnx_path} → {trt_path}")
+        TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+        builder = trt.Builder(TRT_LOGGER)
+        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+        parser = trt.OnnxParser(network, TRT_LOGGER)
+        config = builder.create_builder_config()
+        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb * 1024 * 1024)
+
+        if precision == "fp16" and builder.platform_has_fast_fp16:
+            config.set_flag(trt.BuilderFlag.FP16)
+            logger.info("TRT FP16 enabled")
+        elif precision == "int8":
+            config.set_flag(trt.BuilderFlag.INT8)
+            logger.info("TRT INT8 enabled (calibration required)")
+
+        with open(onnx_path, "rb") as f:
+            if not parser.parse(f.read()):
+                for i in range(parser.num_errors):
+                    logger.error(parser.get_error(i))
+                return False
+
+        plan = builder.build_serialized_network(network, config)
+        if plan is None:
+            logger.error("TRT engine build failed")
+            return False
+
+        with open(trt_path, "wb") as f:
+            f.write(plan)
+        logger.success(f"TRT engine saved: {trt_path}")
+        return True
+    except ImportError:
+        logger.warning("TensorRT not available. Skipping TRT optimization.")
+        return False
+    except Exception as e:
+        logger.error(f"TRT build error: {e}")
+        return False
+
+
+# ──────────────────────────────────────────────
+# Performance profiler
+# ──────────────────────────────────────────────
+
+class PipelineProfiler:
+    """Rolling performance stats for all pipeline stages."""
+
+    def __init__(self, window: int = 100):
+        self.window = window
+        self._buffers: Dict[str, deque] = {}
+
+    def record(self, key: str, value_ms: float):
+        if key not in self._buffers:
+            self._buffers[key] = deque(maxlen=self.window)
+        self._buffers[key].append(value_ms)
+
+    def stats(self) -> Dict[str, Dict[str, float]]:
+        out = {}
+        for key, buf in self._buffers.items():
+            arr = list(buf)
+            if arr:
+                out[key] = {
+                    "mean_ms": round(sum(arr) / len(arr), 2),
+                    "max_ms": round(max(arr), 2),
+                    "min_ms": round(min(arr), 2),
+                }
+        return out
+
+    def fps(self) -> float:
+        total = self._buffers.get("total_ms")
+        if not total or len(total) < 2:
+            return 0.0
+        mean = sum(total) / len(total)
+        return round(1000.0 / (mean + 1e-6), 1)
+
+
+# ──────────────────────────────────────────────
+# Main pipeline
+# ──────────────────────────────────────────────
+
+class OmniTrackPipeline:
+    """
+    Full end-to-end perception pipeline.
+    Stages run in serial within a worker thread but output callbacks
+    are non-blocking (asyncio-compatible via loop.call_soon_threadsafe).
+    """
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        device = cfg.get("system", {}).get("device", "cuda")
+        self.device = device
+
+        logger.info("Initializing OmniTrack Pipeline...")
+
+        # ── Build stages ──
+        self.detector = Detector(cfg.get("detection", {}), device=device)
+        self.tracker = ByteTracker(cfg.get("tracking", {}), device=device)
+        self.depth_est = DepthEstimator(cfg.get("depth", {}), device=device)
+
+        cam_cfg = cfg.get("camera", {})
+        frame_w = cam_cfg.get("width", 1920)
+        frame_h = cam_cfg.get("height", 1080)
+
+        self.anomaly = AnomalyDetector(
+            cfg.get("anomaly", {}),
+            device=device,
+            frame_w=frame_w,
+            frame_h=frame_h,
+        )
+        self.profiler = PipelineProfiler()
+
+        # Camera source
+        source = cam_cfg.get("source", 0)
+        self._capture = CaptureThread(source, cam_cfg)
+
+        # Output callback (called with FramePacket after each frame)
+        self._callbacks: List[Callable[[FramePacket], None]] = []
+        self._running = False
+        self._worker_thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # Latest processed packet — used by GUI / MJPEG / API. Must be
+        # initialised here so consumers can safely read it before the
+        # first frame has been processed.
+        self._latest_packet: Optional[FramePacket] = None
+        # Human-readable status shown in the GUI placeholder while no
+        # frames have been produced yet.
+        self.status: str = "Initializing..."
+
+        logger.success("OmniTrack Pipeline initialized")
+
+    def add_callback(self, fn: Callable[[FramePacket], None]):
+        self._callbacks.append(fn)
+
+    def _process_frame(self, packet: FramePacket) -> FramePacket:
+        """Single-frame inference. All timings recorded."""
+        t0 = time.perf_counter()
+
+        # ── Detection ──
+        td0 = time.perf_counter()
+        packet.detections = self.detector.detect(packet.frame)
+        packet.t_detect = time.perf_counter() - td0
+
+        # ── Tracking ──
+        tt0 = time.perf_counter()
+        packet.tracks = self.tracker.update(
+            packet.detections.detections,
+            frame=packet.frame,
+        )
+        packet.t_track = time.perf_counter() - tt0
+
+        # ── Depth ──
+        tdp0 = time.perf_counter()
+        packet.depth_map = self.depth_est.estimate(packet.frame)
+        if packet.depth_map is not None:
+            packet.tracks = self.depth_est.fuse_tracks_3d(
+                packet.tracks, packet.depth_map, packet.frame_id
+            )
+        packet.t_depth = time.perf_counter() - tdp0
+
+        # ── Anomaly ──
+        ta0 = time.perf_counter()
+        packet.alerts, packet.anomaly_scores = self.anomaly.detect(
+            packet.tracks, packet.frame_id
+        )
+        packet.t_anomaly = time.perf_counter() - ta0
+
+        packet.t_total = time.perf_counter() - t0
+
+        # Profiler
+        lat = packet.latency_ms()
+        for k, v in lat.items():
+            self.profiler.record(k, v)
+            
+            
+        self._latest_packet = packet
+        return packet
+
+    def _worker_loop(self):
+        logger.info("Pipeline worker loop started")
+
+        # ── Wait for the capture thread to open the source ──
+        self.status = "Opening video source..."
+        deadline = time.time() + 15  # max 15 s to open
+        while time.time() < deadline:
+            if self._capture.opened:
+                break
+            if self._capture.error:
+                self.status = f"ERROR: {self._capture.error}"
+                logger.error(self.status)
+                self._running = False
+                return
+            if not self._capture.is_alive():
+                self.status = "ERROR: Capture thread died"
+                logger.error(self.status)
+                self._running = False
+                return
+            time.sleep(0.1)
+        else:
+            self.status = "ERROR: Timed out waiting for video source"
+            logger.error(self.status)
+            self._running = False
+            return
+
+        # ── YOLO warmup (skipped on CPU) ──
+        self.status = "Warming up detector..."
+        self.detector.warmup()
+        self.status = "Running"
+        frame_count = 0
+
+        while self._running:
+            packet = self._capture.get_frame(timeout=0.05)
+            if packet is None:
+                # Capture thread may have ended (e.g. short video with no loop)
+                if not self._capture.is_alive():
+                    logger.info("Capture thread ended. Stopping pipeline.")
+                    break
+                continue
+
+            try:
+                packet = self._process_frame(packet)
+                frame_count += 1
+                if frame_count == 1:
+                    logger.success("First frame processed — detections are live.")
+            except Exception as e:
+                logger.error(f"Frame processing error: {e}")
+                import traceback; traceback.print_exc()
+                self.status = f"ERROR processing frame: {e}"
+                continue
+
+            # Fire callbacks
+            for cb in self._callbacks:
+                try:
+                    if self._loop and self._loop.is_running():
+                        self._loop.call_soon_threadsafe(cb, packet)
+                    else:
+                        cb(packet)
+                except Exception as e:
+                    logger.warning(f"Callback error: {e}")
+
+        logger.info("Pipeline worker loop exited")
+
+    def start(self, loop: Optional[asyncio.AbstractEventLoop] = None):
+        self._loop = loop
+        self._running = True
+        self._capture.start()
+        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker_thread.start()
+        logger.success("OmniTrack Pipeline started")
+
+    def stop(self):
+        self._running = False
+        self._capture.stop()
+        if self._worker_thread:
+            self._worker_thread.join(timeout=5)
+        logger.info(f"Pipeline stopped. Final FPS: {self.profiler.fps()}")
+        logger.info(f"Stage stats: {self.profiler.stats()}")
+
+    def get_stats(self) -> dict:
+        return {
+            "fps": self.profiler.fps(),
+            "stages": self.profiler.stats(),
+            "frame_id": self.tracker.frame_id,
+            "active_tracks": len(self.tracker.tracked_tracks),
+        }
+
+    # ── Visualization helper ──
+
+    def visualize(self, packet: FramePacket) -> np.ndarray:
+        """Draw tracks, bboxes, depth overlay on frame. Returns annotated BGR."""
+        frame = packet.frame.copy()
+        H, W = frame.shape[:2]
+
+        # Color palette for track IDs
+        def id_color(tid: int):
+            np.random.seed(tid * 7 + 3)
+            return tuple(int(c) for c in np.random.randint(80, 230, 3))
+
+        # Draw depth map overlay (optional, subtle)
+        if packet.depth_map is not None:
+            d = packet.depth_map
+            d_resized = cv2.resize(d, (W, H))
+            d_colored = cv2.applyColorMap(
+                (d_resized * 255).astype(np.uint8), cv2.COLORMAP_INFERNO
+            )
+            frame = cv2.addWeighted(frame, 0.85, d_colored, 0.15, 0)
+
+        # Forbidden zones
+        for zone in self.anomaly.forbidden_zones:
+            x1, y1, x2, y2 = zone.astype(int)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 200), 2)
+            cv2.putText(frame, "FORBIDDEN", (x1, y1 - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 200), 1)
+
+        # Tracks
+        for track in packet.tracks:
+            color = id_color(track.track_id)
+            x1, y1, x2, y2 = track.bbox.astype(int)
+            score = packet.anomaly_scores.get(track.track_id, 0.0)
+            if score > 0.75:
+                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+            else:
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+
+            # Label
+            label = f"#{track.track_id} {track.class_name} {track.confidence:.2f}"
+            if track.pos3d:
+                label += f" {track.pos3d.z:.1f}m"
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            cv2.rectangle(frame, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
+            cv2.putText(frame, label, (x1 + 2, y1 - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+            # Trajectory tail
+            if len(track.bbox_history) >= 2:
+                centers = [
+                    (int((b[0] + b[2]) / 2), int((b[1] + b[3]) / 2))
+                    for b in track.bbox_history[-30:]
+                ]
+                for i in range(1, len(centers)):
+                    alpha = i / len(centers)
+                    cv2.line(frame, centers[i - 1], centers[i],
+                             tuple(int(c * alpha) for c in color), 2)
+
+        # Alert banners
+        for i, alert in enumerate(packet.alerts):
+            cv2.putText(
+                frame,
+                f"⚠ {alert.alert_type.value.upper()}: {alert.message[:60]}",
+                (10, 30 + i * 24),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 80, 255), 2,
+            )
+
+        # Stats overlay
+        fps = self.profiler.fps()
+        stats_text = (
+            f"FPS:{fps:.1f} "
+            f"Det:{packet.latency_ms()['detect_ms']}ms "
+            f"Trk:{packet.latency_ms()['track_ms']}ms "
+            f"Dep:{packet.latency_ms()['depth_ms']}ms "
+            f"Tracks:{len(packet.tracks)}"
+        )
+        cv2.putText(frame, stats_text, (10, H - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 255, 100), 1)
+
+        return frame
+</file>
+
+<file path="frontend/index.html">
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniTrack</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+</html>
+</file>
+
+<file path="frontend/package.json">
+{
+  "name": "omnitrack-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "d3": "^7.9.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.2.1",
+    "vite": "^5.1.6"
+  }
+}
+</file>
+
+<file path="frontend/src/App.jsx">
+import { useState, useEffect, useRef, useCallback } from "react";
+import TrackTable from "./components/TrackTable";
+import AlertPanel from "./components/AlertPanel";
+import HeatmapCanvas from "./components/HeatmapCanvas";
+import StatsBar from "./components/StatsBar";
+import VideoFeed from "./components/VideoFeed";
+import TrajectoryMap from "./components/TrajectoryMap";
+import { useWebSocket } from "./hooks/useWebSocket";
+import { useAlerts } from "./hooks/useAlerts";
+
+const WS_URL = import.meta.env.VITE_WS_URL || "ws://localhost:8000/ws";
+const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState("live");
+  const { packet, connected, latency } = useWebSocket(WS_URL);
+  const { alerts, clearAlerts } = useAlerts(packet);
+  const [showZoneEditor, setShowZoneEditor] = useState(false);
+
+  const tabs = [
+    { id: "live",       label: "Live Feed" },
+    { id: "tracks",     label: "Tracks" },
+    { id: "heatmap",    label: "Heatmap" },
+    { id: "trajectory", label: "Trajectories" },
+    { id: "alerts",     label: `Alerts${alerts.length > 0 ? ` (${alerts.length})` : ""}` },
+  ];
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div className="header-left">
+          <span className="logo">OmniTrack</span>
+          <span className={`conn-badge ${connected ? "conn-ok" : "conn-err"}`}>
+            {connected ? "● LIVE" : "○ DISCONNECTED"}
+          </span>
+        </div>
+        <StatsBar packet={packet} latency={latency} apiUrl={API_URL} />
+      </header>
+
+      <nav className="tabs">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            className={`tab-btn ${activeTab === t.id ? "active" : ""}`}
+            onClick={() => setActiveTab(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="main-content">
+        {activeTab === "live" && (
+          <div className="live-layout">
+            <VideoFeed apiUrl={API_URL} packet={packet} />
+            <div className="side-panel">
+              <AlertPanel alerts={alerts.slice(-8)} compact />
+            </div>
+          </div>
+        )}
+        {activeTab === "tracks" && <TrackTable tracks={packet?.tracks ?? []} />}
+        {activeTab === "heatmap" && (
+          <HeatmapCanvas tracks={packet?.tracks ?? []} width={960} height={540} />
+        )}
+        {activeTab === "trajectory" && (
+          <TrajectoryMap tracks={packet?.tracks ?? []} width={960} height={540} />
+        )}
+        {activeTab === "alerts" && (
+          <AlertPanel alerts={alerts} onClear={clearAlerts} />
+        )}
+      </main>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/components/AlertPanel.jsx">
+const TYPE_COLORS = {
+  loitering: "#f59e0b",
+  crowd_surge: "#ef4444",
+  speed_anomaly: "#8b5cf6",
+  forbidden_zone: "#dc2626",
+  trajectory_anomaly: "#3b82f6",
+  disappearance: "#6b7280",
+};
+
+export default function AlertPanel({ alerts, onClear, compact = false }) {
+  if (!alerts.length)
+    return <div className="empty">No alerts{compact ? "" : " — system nominal ✓"}</div>;
+
+  return (
+    <div className={`alert-panel ${compact ? "compact" : ""}`}>
+      {!compact && (
+        <div className="alert-header">
+          <span>{alerts.length} alert{alerts.length !== 1 ? "s" : ""}</span>
+          {onClear && <button className="btn-sm" onClick={onClear}>Clear</button>}
+        </div>
+      )}
+      <div className="alert-list">
+        {[...alerts].reverse().map((a, i) => (
+          <div
+            key={i}
+            className="alert-item"
+            style={{ borderLeftColor: TYPE_COLORS[a.type] ?? "#999" }}
+          >
+            <div className="alert-type" style={{ color: TYPE_COLORS[a.type] ?? "#999" }}>
+              {a.type.replace(/_/g, " ").toUpperCase()}
+            </div>
+            <div className="alert-msg">{a.message}</div>
+            <div className="alert-meta">
+              conf: {(a.confidence * 100).toFixed(0)}%
+              {a.track_id != null && <> · track #{a.track_id}</>}
+              · frame {a.frame_id}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/components/HeatmapCanvas.jsx">
+import { useRef, useEffect } from "react";
+
+// ──── HeatmapCanvas ────
+export default function HeatmapCanvas({ tracks, width = 960, height = 540 }) {
+  const canvasRef = useRef(null);
+  const bufRef = useRef(new Float32Array(width * height));
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+
+    // Decay existing heatmap
+    const buf = bufRef.current;
+    for (let i = 0; i < buf.length; i++) buf[i] *= 0.97;
+
+    // Add current track centers
+    for (const t of tracks) {
+      if (!t.center) continue;
+      const [cx, cy] = t.center;
+      // Map to heatmap resolution (assumes 1920x1080 source)
+      const hx = Math.round((cx / 1920) * width);
+      const hy = Math.round((cy / 1080) * height);
+      const r = 18;
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const px = hx + dx, py = hy + dy;
+          if (px < 0 || px >= width || py < 0 || py >= height) continue;
+          const dist = Math.hypot(dx, dy) / r;
+          if (dist > 1) continue;
+          buf[py * width + px] += (1 - dist) * 0.4;
+        }
+      }
+    }
+
+    // Find max for normalization
+    let max = 1;
+    for (let i = 0; i < buf.length; i++) if (buf[i] > max) max = buf[i];
+
+    // Draw
+    const imgData = ctx.createImageData(width, height);
+    for (let i = 0; i < buf.length; i++) {
+      const v = Math.min(1, buf[i] / max);
+      const [r, g, b] = heatColor(v);
+      imgData.data[i * 4 + 0] = r;
+      imgData.data[i * 4 + 1] = g;
+      imgData.data[i * 4 + 2] = b;
+      imgData.data[i * 4 + 3] = v > 0.02 ? Math.round(v * 200) : 0;
+    }
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "#111";
+    ctx.fillRect(0, 0, width, height);
+    ctx.putImageData(imgData, 0, 0);
+  }, [tracks, width, height]);
+
+  return (
+    <div className="canvas-wrap">
+      <canvas ref={canvasRef} width={width} height={height} className="heatmap-canvas" />
+      <div className="canvas-label">Presence Heatmap</div>
+    </div>
+  );
+}
+
+function heatColor(v) {
+  // Cold → warm: blue → cyan → green → yellow → red
+  const stops = [
+    [0,   [0, 0, 180]],
+    [0.25,[0, 200, 255]],
+    [0.5, [0, 220, 0]],
+    [0.75,[255, 220, 0]],
+    [1.0, [255, 0, 0]],
+  ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const [t0, c0] = stops[i];
+    const [t1, c1] = stops[i + 1];
+    if (v >= t0 && v <= t1) {
+      const f = (v - t0) / (t1 - t0);
+      return c0.map((c, j) => Math.round(c + f * (c1[j] - c)));
+    }
+  }
+  return [255, 0, 0];
+}
+</file>
+
+<file path="frontend/src/components/StatsBar.jsx">
+import { useRef, useEffect, useState } from "react";
+
+// ──── TrajectoryMap ────
+export function TrajectoryMap({ tracks, width = 960, height = 540 }) {
+  const canvasRef = useRef(null);
+  const historyRef = useRef({});
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+
+    // Update histories
+    for (const t of tracks) {
+      if (!t.center) continue;
+      if (!historyRef.current[t.track_id]) historyRef.current[t.track_id] = [];
+      const h = historyRef.current[t.track_id];
+      h.push([...t.center]);
+      if (h.length > 150) h.shift();
+    }
+
+    // Prune old tracks
+    const activeIds = new Set(tracks.map((t) => t.track_id));
+    for (const id of Object.keys(historyRef.current)) {
+      if (!activeIds.has(Number(id))) {
+        if (historyRef.current[id].length > 0) {
+          historyRef.current[id].shift();
+          if (!historyRef.current[id].length) delete historyRef.current[id];
+        }
+      }
+    }
+
+    ctx.fillStyle = "rgba(10, 10, 20, 0.35)";
+    ctx.fillRect(0, 0, width, height);
+
+    const scaleX = width / 1920;
+    const scaleY = height / 1080;
+
+    for (const [id, history] of Object.entries(historyRef.current)) {
+      if (history.length < 2) continue;
+      const hue = (Number(id) * 67) % 360;
+      for (let i = 1; i < history.length; i++) {
+        const alpha = i / history.length;
+        ctx.beginPath();
+        ctx.moveTo(history[i - 1][0] * scaleX, history[i - 1][1] * scaleY);
+        ctx.lineTo(history[i][0] * scaleX, history[i][1] * scaleY);
+        ctx.strokeStyle = `hsla(${hue}, 80%, 60%, ${alpha})`;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      // Draw head
+      const last = history[history.length - 1];
+      ctx.beginPath();
+      ctx.arc(last[0] * scaleX, last[1] * scaleY, 5, 0, Math.PI * 2);
+      ctx.fillStyle = `hsl(${hue}, 80%, 70%)`;
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "10px monospace";
+      ctx.fillText(`#${id}`, last[0] * scaleX + 7, last[1] * scaleY + 4);
+    }
+  }, [tracks, width, height]);
+
+  return (
+    <div className="canvas-wrap">
+      <canvas ref={canvasRef} width={width} height={height} className="trajectory-canvas" />
+      <div className="canvas-label">Track Trajectories</div>
+    </div>
+  );
+}
+
+export default TrajectoryMap;
+
+// ──── StatsBar ────
+export function StatsBar({ packet, latency, apiUrl }) {
+  const [serverStats, setServerStats] = useState(null);
+
+  useEffect(() => {
+    const id = setInterval(async () => {
+      try {
+        const r = await fetch(`${apiUrl}/stats`);
+        setServerStats(await r.json());
+      } catch {}
+    }, 2000);
+    return () => clearInterval(id);
+  }, [apiUrl]);
+
+  const fps = serverStats?.fps ?? 0;
+  const totalMs = packet?.latency?.total_ms ?? 0;
+  const trackCount = packet?.tracks?.length ?? 0;
+
+  return (
+    <div className="stats-bar">
+      <Stat label="FPS" value={fps.toFixed(1)} />
+      <Stat label="Latency" value={`${totalMs}ms`} warn={totalMs > 33} />
+      <Stat label="Tracks" value={trackCount} />
+      <Stat label="Frame" value={packet?.frame_id ?? 0} />
+      <Stat label="WS" value={`${latency}ms`} warn={latency > 200} />
+    </div>
+  );
+}
+
+function Stat({ label, value, warn = false }) {
+  return (
+    <div className="stat">
+      <span className="stat-label">{label}</span>
+      <span className={`stat-val ${warn ? "warn" : ""}`}>{value}</span>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/components/TrackTable.jsx">
+export default function TrackTable({ tracks }) {
+  if (!tracks.length) return <div className="empty">No active tracks</div>;
+
+  return (
+    <div className="track-table-wrap">
+      <table className="track-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Class</th>
+            <th>Conf</th>
+            <th>Center X</th>
+            <th>Center Y</th>
+            <th>Depth (m)</th>
+            <th>Age</th>
+            <th>State</th>
+          </tr>
+        </thead>
+        <tbody>
+          {tracks.map((t) => (
+            <tr key={t.track_id} className={t.state === "lost" ? "row-lost" : ""}>
+              <td><span className="track-id">#{t.track_id}</span></td>
+              <td>{t.class_name}</td>
+              <td>{(t.confidence * 100).toFixed(1)}%</td>
+              <td>{t.center?.[0]?.toFixed(0) ?? "—"}</td>
+              <td>{t.center?.[1]?.toFixed(0) ?? "—"}</td>
+              <td>{t.pos3d ? t.pos3d.z.toFixed(2) : "—"}</td>
+              <td>{t.age}</td>
+              <td><span className={`badge badge-${t.state}`}>{t.state}</span></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/components/TrajectoryMap.jsx">
+// ──── TrajectoryMap.jsx ────
+// Lightweight 2D trajectory map. Keeps a short rolling history of each
+// track's center point and draws fading polylines on a canvas. Pure
+// React + Canvas2D — no external deps, no WebGL.
+import { useEffect, useRef } from "react";
+
+const HISTORY_LEN = 60;     // frames of trail per track
+const TRAIL_FADE = 0.92;    // alpha multiplier per segment
+
+function colorForId(id) {
+  // Deterministic pleasant color from track id.
+  const h = (id * 137) % 360;
+  return `hsl(${h}, 70%, 60%)`;
+}
+
+export default function TrajectoryMap({ tracks = [], width = 960, height = 540 }) {
+  const canvasRef = useRef(null);
+  const historyRef = useRef(new Map());     // track_id -> [{x,y}, ...]
+  const lastSeenRef = useRef(new Map());    // track_id -> frames since last seen
+
+  useEffect(() => {
+    const history = historyRef.current;
+    const lastSeen = lastSeenRef.current;
+    const seen = new Set();
+
+    // Append current centers to history.
+    for (const t of tracks) {
+      if (!t || !t.bbox || t.bbox.length < 4) continue;
+      const [x1, y1, x2, y2] = t.bbox;
+      const cx = (x1 + x2) / 2;
+      const cy = (y1 + y2) / 2;
+      const id = t.track_id;
+      seen.add(id);
+      lastSeen.set(id, 0);
+
+      let arr = history.get(id);
+      if (!arr) {
+        arr = [];
+        history.set(id, arr);
+      }
+      arr.push({ x: cx, y: cy });
+      if (arr.length > HISTORY_LEN) arr.shift();
+    }
+
+    // Age out tracks not seen for a while.
+    for (const [id, age] of lastSeen.entries()) {
+      if (!seen.has(id)) {
+        lastSeen.set(id, age + 1);
+        if (age + 1 > 90) {
+          history.delete(id);
+          lastSeen.delete(id);
+        }
+      }
+    }
+
+    // Render.
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+
+    // Determine source frame size from any track's bbox extent or fall
+    // back to the canvas size. We assume bbox coordinates are in pixel
+    // space of the original video frame.
+    let srcW = 1920, srcH = 1080;
+    for (const t of tracks) {
+      if (!t.bbox) continue;
+      srcW = Math.max(srcW, t.bbox[2]);
+      srcH = Math.max(srcH, t.bbox[3]);
+    }
+    const sx = width / srcW;
+    const sy = height / srcH;
+
+    ctx.fillStyle = "#0b0f17";
+    ctx.fillRect(0, 0, width, height);
+
+    // Light grid for context.
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    ctx.lineWidth = 1;
+    const gx = 8, gy = 6;
+    for (let i = 1; i < gx; i++) {
+      const x = (width * i) / gx;
+      ctx.beginPath();
+      ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
+    }
+    for (let j = 1; j < gy; j++) {
+      const y = (height * j) / gy;
+      ctx.beginPath();
+      ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
+    }
+
+    // Draw trails.
+    for (const [id, pts] of history.entries()) {
+      if (pts.length < 2) continue;
+      const col = colorForId(id);
+
+      // Fading segments — newest is brightest.
+      let alpha = 1.0;
+      for (let i = pts.length - 1; i > 0; i--) {
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = alpha;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(pts[i - 1].x * sx, pts[i - 1].y * sy);
+        ctx.lineTo(pts[i].x * sx, pts[i].y * sy);
+        ctx.stroke();
+        alpha *= TRAIL_FADE;
+      }
+      ctx.globalAlpha = 1.0;
+
+      // Head dot + label on the most recent point.
+      const head = pts[pts.length - 1];
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(head.x * sx, head.y * sy, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+      ctx.fillText(`#${id}`, head.x * sx + 6, head.y * sy - 6);
+    }
+  }, [tracks, width, height]);
+
+  return (
+    <div className="trajectory-map">
+      <div className="feed-header">
+        <span>Trajectories ({tracks.length} active)</span>
+      </div>
+      <canvas
+        ref={canvasRef}
+        width={width}
+        height={height}
+        style={{ width: "100%", height: "auto", display: "block" }}
+      />
+    </div>
+  );
+}
+</file>
+
+<file path="frontend/src/components/VideoFeed.jsx">
+// ──── VideoFeed.jsx ────
+import { useEffect, useRef, useState } from "react";
+
+export default function VideoFeed({ apiUrl, packet }) {
+  const imgRef = useRef(null);
+  const [useStream, setUseStream] = useState(true);
+
+  // Refresh MJPEG URL to avoid caching
+  const streamUrl = `${apiUrl}/stream/mjpeg`;
+
+  return (
+    <div className="video-feed">
+      <div className="feed-header">
+        <span>Live Feed</span>
+        <button className="btn-sm" onClick={() => setUseStream((v) => !v)}>
+          {useStream ? "Switch to Polling" : "Switch to Stream"}
+        </button>
+      </div>
+      {useStream ? (
+        <img
+          ref={imgRef}
+          src={streamUrl}
+          alt="Live feed"
+          className="feed-img"
+          onError={() => setUseStream(false)}
+        />
+      ) : (
+        <PollingFeed apiUrl={apiUrl} />
+      )}
+      <div className="feed-overlay">
+        <span>Tracks: {packet?.tracks?.length ?? 0}</span>
+        <span>Frame: {packet?.frame_id ?? 0}</span>
+      </div>
+    </div>
+  );
+}
+
+function PollingFeed({ apiUrl }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    const id = setInterval(async () => {
+      try {
+        const r = await fetch(`${apiUrl}/frame/base64`);
+        const d = await r.json();
+        setSrc(`data:image/jpeg;base64,${d.image}`);
+      } catch {}
+    }, 100);
+    return () => clearInterval(id);
+  }, [apiUrl]);
+  return <img src={src} alt="Polled feed" className="feed-img" />;
+}
+</file>
+
+<file path="frontend/src/hooks/useAlerts.js">
+import { useState, useEffect } from "react";
+
+export function useAlerts(packet) {
+  const [alerts, setAlerts] = useState([]);
+
+  useEffect(() => {
+    if (!packet?.alerts?.length) return;
+    setAlerts((prev) => {
+      const combined = [...prev, ...packet.alerts];
+      // Deduplicate by timestamp + type
+      const seen = new Set();
+      const deduped = combined.filter((a) => {
+        const key = `${a.type}_${a.track_id}_${Math.floor(a.timestamp)}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      return deduped.slice(-500); // Cap at 500
+    });
+  }, [packet]);
+
+  const clearAlerts = () => setAlerts([]);
+
+  return { alerts, clearAlerts };
+}
+</file>
+
+<file path="frontend/src/hooks/useWebSocket.js">
+import { useState, useEffect, useRef, useCallback } from "react";
+
+export function useWebSocket(url) {
+  const [packet, setPacket] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [latency, setLatency] = useState(0);
+  const wsRef = useRef(null);
+  const reconnectTimer = useRef(null);
+  const lastMsgTime = useRef(Date.now());
+
+  const connect = useCallback(() => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    const ws = new WebSocket(url);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setConnected(true);
+      clearTimeout(reconnectTimer.current);
+    };
+
+    ws.onmessage = (e) => {
+      const now = Date.now();
+      setLatency(now - lastMsgTime.current);
+      lastMsgTime.current = now;
+      try {
+        const data = JSON.parse(e.data);
+        if (data.type === "frame") setPacket(data);
+      } catch {}
+    };
+
+    ws.onclose = () => {
+      setConnected(false);
+      reconnectTimer.current = setTimeout(connect, 2000);
+    };
+
+    ws.onerror = () => ws.close();
+  }, [url]);
+
+  useEffect(() => {
+    connect();
+    return () => {
+      clearTimeout(reconnectTimer.current);
+      wsRef.current?.close();
+    };
+  }, [connect]);
+
+  const send = useCallback((msg) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(msg));
+    }
+  }, []);
+
+  return { packet, connected, latency, send };
+}
+</file>
+
+<file path="frontend/src/index.css">
+/* OmniTrack Dashboard CSS */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #0a0c10;
+  --bg2: #111520;
+  --bg3: #181d28;
+  --border: rgba(255,255,255,0.08);
+  --text: #e2e8f0;
+  --text2: #94a3b8;
+  --accent: #3b82f6;
+  --accent2: #8b5cf6;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+  --font: -apple-system, 'Inter', 'Segoe UI', sans-serif;
+  --mono: 'JetBrains Mono', 'Fira Code', monospace;
+}
+
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  min-height: 100vh;
+}
+
+/* ── Header ── */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 1.5rem;
+  height: 52px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border);
+  gap: 1rem;
+}
+
+.header-left { display: flex; align-items: center; gap: 12px; }
+
+.logo {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.conn-badge {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  padding: 2px 8px;
+  border-radius: 20px;
+}
+.conn-ok  { background: rgba(34,197,94,0.15); color: var(--ok); }
+.conn-err { background: rgba(239,68,68,0.15);  color: var(--err); }
+
+/* ── Stats bar ── */
+.stats-bar { display: flex; gap: 1.5rem; }
+.stat { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+.stat-label { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--text2); }
+.stat-val   { font-size: 13px; font-weight: 600; font-family: var(--mono); color: var(--text); }
+.stat-val.warn { color: var(--warn); }
+
+/* ── Tabs ── */
+.tabs {
+  display: flex;
+  gap: 0;
+  padding: 0 1.5rem;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-btn {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text2);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 10px 16px;
+  transition: all .15s;
+}
+.tab-btn:hover { color: var(--text); }
+.tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+/* ── Main ── */
+.main-content { padding: 1.25rem 1.5rem; }
+
+/* ── Live layout ── */
+.live-layout {
+  display: grid;
+  grid-template-columns: 1fr 320px;
+  gap: 1rem;
+  height: calc(100vh - 120px);
+}
+
+.side-panel {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: .75rem;
+  overflow-y: auto;
+}
+
+/* ── Video feed ── */
+.video-feed {
+  position: relative;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.feed-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: .4rem .75rem;
+  background: rgba(0,0,0,0.5);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text2);
+  z-index: 2;
+}
+
+.feed-img {
+  flex: 1;
+  width: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.feed-overlay {
+  position: absolute;
+  bottom: 8px; left: 8px;
+  display: flex;
+  gap: 12px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: rgba(255,255,255,0.8);
+  background: rgba(0,0,0,0.5);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+/* ── Track table ── */
+.track-table-wrap { overflow-x: auto; }
+
+.track-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.track-table th {
+  background: var(--bg3);
+  color: var(--text2);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+}
+
+.track-table td {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.track-table tr:hover td { background: rgba(255,255,255,0.03); }
+.track-table tr.row-lost td { opacity: .5; }
+
+.track-id { color: var(--accent); font-weight: 600; }
+
+.badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 12px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.badge-tracked  { background: rgba(34,197,94,0.15); color: var(--ok); }
+.badge-lost     { background: rgba(239,68,68,0.15);  color: var(--err); }
+.badge-new      { background: rgba(59,130,246,0.15); color: var(--accent); }
+.badge-removed  { background: rgba(100,100,100,0.2); color: #666; }
+
+/* ── Alerts ── */
+.alert-panel { display: flex; flex-direction: column; gap: .5rem; }
+
+.alert-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: .5rem;
+  font-size: 13px;
+  color: var(--text2);
+}
+
+.alert-list { display: flex; flex-direction: column; gap: .4rem; }
+
+.alert-item {
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  border-left: 3px solid #666;
+  border-radius: 6px;
+  padding: .5rem .75rem;
+}
+
+.alert-type { font-size: 10px; font-weight: 700; letter-spacing: .06em; margin-bottom: 2px; }
+.alert-msg  { font-size: 12px; color: var(--text); margin-bottom: 2px; }
+.alert-meta { font-size: 11px; color: var(--text2); font-family: var(--mono); }
+
+.alert-panel.compact .alert-item { padding: .35rem .5rem; }
+.alert-panel.compact .alert-msg  { font-size: 11px; }
+
+/* ── Canvas ── */
+.canvas-wrap {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0a0c10;
+  border: 1px solid var(--border);
+  display: inline-block;
+}
+
+.heatmap-canvas,
+.trajectory-canvas {
+  display: block;
+  max-width: 100%;
+}
+
+.canvas-label {
+  position: absolute;
+  top: 8px; left: 8px;
+  font-size: 11px;
+  color: rgba(255,255,255,0.5);
+  background: rgba(0,0,0,0.4);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+/* ── Buttons ── */
+.btn-sm {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text2);
+  font-size: 11px;
+  padding: 3px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all .12s;
+}
+.btn-sm:hover { background: var(--bg3); color: var(--text); }
+
+/* ── Empty state ── */
+.empty {
+  color: var(--text2);
+  font-size: 13px;
+  padding: 2rem;
+  text-align: center;
+}
+
+/* ── Scrollbars ── */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.22); }
+</file>
+
+<file path="frontend/src/main.jsx">
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App.jsx";
+import "./index.css";
+
+ReactDOM.createRoot(document.getElementById("root")).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+</file>
+
+<file path="frontend/vite.config.js">
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: {
+      "/api": "http://localhost:8000",
+      "/ws": { target: "ws://localhost:8000", ws: true },
+    },
+  },
+});
+</file>
+
+<file path="main.py">
+"""
+OmniTrack — Main Entry Point
+Runs the perception pipeline + API server in a single process.
+
+Usage:
+  # Quickstart (webcam)
+  python main.py
+
+  # Custom config
+  python main.py --config configs/config.yaml
+
+  # Video file
+  python main.py --source path/to/video.mp4
+
+  # RTSP stream
+  python main.py --source rtsp://192.168.1.100:554/stream
+
+  # Headless (no GUI window)
+  python main.py --no-gui
+
+  # API only (no GUI)
+  python main.py --api-only
+"""
+
+import argparse
+import asyncio
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import yaml
+from loguru import logger
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+console = Console()
+
+
+def load_config(config_path: str, overrides: dict = None) -> dict:
+    with open(config_path) as f:
+        cfg = yaml.safe_load(f)
+    if overrides:
+        for k, v in overrides.items():
+            keys = k.split(".")
+            d = cfg
+            for key in keys[:-1]:
+                d = d.setdefault(key, {})
+            d[keys[-1]] = v
+    return cfg
+
+
+def print_banner():
+    console.print(Panel.fit(
+        "[bold blue]OmniTrack[/bold blue] [dim]v1.0[/dim]\n"
+        "[dim]Real-time multi-modal perception system[/dim]\n\n"
+        "[green]●[/green] YOLOv10 / RT-DETRv2 detection\n"
+        "[green]●[/green] ByteTrack + ReID multi-object tracking\n"
+        "[green]●[/green] Depth Anything v2 monocular 3D\n"
+        "[green]●[/green] Spatiotemporal anomaly detection\n"
+        "[green]●[/green] FastAPI + WebSocket streaming\n"
+        "[green]●[/green] React analytics dashboard",
+        border_style="blue",
+        title="[bold]OmniTrack[/bold]",
+    ))
+
+
+async def run_api(cfg: dict):
+    """Start the FastAPI server (imports happen here to avoid circular import)."""
+    import uvicorn
+    from api.server import app
+
+    api_cfg = cfg.get("api", {})
+    config = uvicorn.Config(
+        app,
+        host=api_cfg.get("host", "0.0.0.0"),
+        port=api_cfg.get("port", 8000),
+        loop="asyncio",
+        log_level="warning",
+    )
+    server = uvicorn.Server(config)
+    await server.serve()
+
+
+def run_gui(pipeline, args):
+    import cv2
+    import time
+    import numpy as np
+
+    logger.info("GUI window started. Press 'q' to quit, 'r' to reset tracker.")
+    cv2.namedWindow("OmniTrack", cv2.WINDOW_NORMAL)
+    cv2.resizeWindow("OmniTrack", 1080, 1280)
+
+    def make_status_frame(text: str) -> np.ndarray:
+        """Black frame with centred status text."""
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        # Split long lines
+        lines = text.split("\n") if "\n" in text else [text]
+        y = 340
+        for line in lines:
+            (tw, _), _ = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+            x = max(10, (1280 - tw) // 2)
+            color = (0, 0, 255) if "ERROR" in line else (200, 200, 200)
+            cv2.putText(img, line, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+            y += 40
+        return img
+
+    while True:
+        if not pipeline._running:
+            # Show the final status for a moment so the user sees the error
+            status = getattr(pipeline, "status", "Stopped")
+            if "ERROR" in status:
+                cv2.imshow("OmniTrack", make_status_frame(status))
+                cv2.waitKey(3000)
+            break
+
+        packet = getattr(pipeline, "_latest_packet", None)
+        if packet is None:
+            status = getattr(pipeline, "status", "Starting OmniTrack...")
+            cv2.imshow("OmniTrack", make_status_frame(status))
+        else:
+            try:
+                vis = pipeline.visualize(packet)
+                cv2.imshow("OmniTrack", vis)
+            except Exception as e:
+                logger.warning(f"Visualization error: {e}")
+                cv2.imshow("OmniTrack", make_status_frame(f"Vis error: {e}"))
+
+        # IMPORTANT: waitKey must be called every iteration, including
+        # when no frame is available, otherwise the OpenCV window stops
+        # processing OS events and appears frozen / "not responding".
+        
+
+        fps = 30
+        if pipeline._capture.cap is not None:
+            fps_val = pipeline._capture.cap.get(cv2.CAP_PROP_FPS)
+            if fps_val > 0:
+                fps = fps_val
+        delay = int(1000 / fps)
+
+        key = cv2.waitKey(delay) & 0xFF
+        if key == ord("q"):
+            break
+        elif key == ord("r"):
+            pipeline.tracker.reset()
+            logger.info("Tracker reset")
+
+    cv2.destroyAllWindows()
+    pipeline.stop()
+
+def main():
+    parser = argparse.ArgumentParser(description="OmniTrack Perception System")
+    # Default to a path relative to this script so it works on any machine.
+    default_config = str(Path(__file__).resolve().parent / "configs" / "config.yaml")
+    parser.add_argument("--config", default=default_config)
+    parser.add_argument("--source", default=None, help="Camera index, video path, or RTSP URL")
+    parser.add_argument("--no-gui", action="store_true")
+    parser.add_argument("--api-only", action="store_true", help="Start API server only (no pipeline)")
+    parser.add_argument("--device", default=None, help="cuda or cpu")
+    parser.add_argument("--port", default=None, type=int)
+    args = parser.parse_args()
+
+    print_banner()
+
+    if not Path(args.config).exists():
+        logger.error(f"Config not found: {args.config}")
+        sys.exit(1)
+
+    overrides = {}
+    if args.source is not None:
+        try:
+            overrides["camera.source"] = int(args.source)
+        except ValueError:
+            overrides["camera.source"] = args.source
+    if args.device:
+        overrides["system.device"] = args.device
+    if args.port:
+        overrides["api.port"] = args.port
+
+    cfg = load_config(args.config, overrides)
+
+    # Auto-fall back to CPU if CUDA is requested but not available.
+    requested_device = cfg.get("system", {}).get("device", "cuda")
+    if requested_device == "cuda":
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                logger.warning("CUDA requested but not available — falling back to CPU.")
+                cfg.setdefault("system", {})["device"] = "cpu"
+        except Exception:
+            logger.warning("Could not check CUDA availability — falling back to CPU.")
+            cfg.setdefault("system", {})["device"] = "cpu"
+
+    logger.info(f"Config: {args.config}")
+    logger.info(f"Device: {cfg['system']['device']}")
+    logger.info(f"Camera: {cfg['camera']['source']}")
+    logger.info(f"Model: {cfg['detection']['model']}")
+
+    if args.api_only:
+        # Just serve API without pipeline
+        logger.info("API-only mode (no pipeline)")
+        asyncio.run(run_api(cfg))
+        return
+
+    # ── Full pipeline + API ──
+    from engine.pipeline import OmniTrackPipeline
+    pipeline = OmniTrackPipeline(cfg)
+
+    # Graceful shutdown
+    def shutdown(sig, frame):
+        logger.info("Shutting down...")
+        pipeline.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    # Start API in background thread
+    loop = asyncio.new_event_loop()
+
+    def start_api():
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(run_api(cfg))
+
+    api_thread = threading.Thread(target=start_api, daemon=True)
+    api_thread.start()
+
+    # Start pipeline
+    pipeline.start(loop=loop)
+    from api.server import set_pipeline
+    set_pipeline(pipeline)
+
+    # Print access info
+    port = cfg.get("api", {}).get("port", 8000)
+    console.print(f"\n[bold green]✓[/bold green] Pipeline running")
+    console.print(f"[bold green]✓[/bold green] API: [link=http://localhost:{port}]http://localhost:{port}[/link]")
+    console.print(f"[bold green]✓[/bold green] Dashboard: [link=http://localhost:5173]http://localhost:5173[/link] [dim](npm run dev in frontend/)[/dim]")
+    console.print(f"[bold green]✓[/bold green] MJPEG: [link=http://localhost:{port}/stream/mjpeg]http://localhost:{port}/stream/mjpeg[/link]")
+    console.print(f"[dim]Press Ctrl+C to stop | Press 'q' in GUI window to quit[/dim]\n")
+
+    if not args.no_gui:
+        try:
+            run_gui(pipeline, args)
+        except Exception as e:
+            logger.warning(f"GUI unavailable ({e}). Running headless.")
+            import time
+            while pipeline._running:
+                time.sleep(1)
+                stats = pipeline.get_stats()
+                logger.info(
+                    f"FPS={stats['fps']} | Tracks={stats['active_tracks']} | Frame={stats['frame_id']}"
+                )
+    else:
+        logger.info("Running headless (--no-gui). Ctrl+C to stop.")
+        import time
+        while pipeline._running:
+            time.sleep(5)
+            stats = pipeline.get_stats()
+            logger.info(
+                f"FPS={stats['fps']} | Tracks={stats['active_tracks']} | Frame={stats['frame_id']}"
+            )
+
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path="README.md">
+# OmniTrack 🎯
+
+**God-level real-time multi-modal computer vision system.**
+
+YOLOv10/RT-DETRv2 detection · ByteTrack+ReID tracking · Depth Anything v2 monocular 3D · Spatiotemporal anomaly detection · FastAPI WebSocket API · React dashboard — all at **60+ FPS** on a single GPU.
+
+> **What's fixed in this build**
+> - Tracker bug where bounding boxes never appeared on the video feed (new tracks were stuck in the `NEW` state and never promoted to `TRACKED`).
+> - GUI window appearing as "not responding" — `cv2.waitKey` is now pumped every iteration, including while the pipeline is warming up.
+> - Hardcoded Windows config path replaced with a path relative to the script.
+> - Auto-fallback to CPU when CUDA isn't available (instead of crashing).
+> - ReID disabled by default since the OSNet weights are not shipped — random-init ReID was actively hurting tracking.
+> - Depth model gracefully disables itself if `transformers` / MiDaS aren't available (no more interactive `y/N` hangs).
+> - Anomaly transformer scoring auto-disables if no trained weights are present (rule-based checks still run).
+> - `requirements.txt` cleaned: `pycuda`, TensorRT, redis, celery, transformers, CLIP are all optional / commented.
+> - Missing `frontend/src/components/TrajectoryMap.jsx` added.
+
+---
+
+## Architecture
+
+```
+Camera/Video
+    │
+    ▼
+CaptureThread (dedicated thread, non-blocking queue)
+    │
+    ▼
+┌─────────────────────────────────────────────────────────┐
+│                 OmniTrackPipeline                        │
+│                                                          │
+│  ┌──────────────┐   ┌──────────────┐   ┌─────────────┐ │
+│  │  Detector    │──▶│  ByteTracker │──▶│DepthEstimator│ │
+│  │ YOLOv10 /   │   │  + ReID      │   │DepthAnything │ │
+│  │ RT-DETRv2   │   │  + Kalman    │   │ v2 → 3D xyz  │ │
+│  │ + CLIP head │   └──────────────┘   └─────────────┘ │
+│  └──────────────┘                                       │
+│                          │                               │
+│                          ▼                               │
+│                  ┌──────────────┐                        │
+│                  │ AnomalyDet.  │                        │
+│                  │ Transformer  │                        │
+│                  │ + Rule engine│                        │
+│                  └──────────────┘                        │
+└─────────────────────────────────────────────────────────┘
+    │                         │
+    ▼                         ▼
+FastAPI REST            WebSocket broadcast
+/tracks                 30 Hz → React dashboard
+/alerts                 (tracks, alerts, 3D, scores)
+/frame/jpeg
+/stream/mjpeg
+```
+
+---
+
+## Quick Start
+
+### 1. Install
+
+```bash
+# Clone & install Python deps
+git clone https://github.com/you/omnitrack
+cd omnitrack
+pip install -r requirements.txt
+
+# Install dashboard deps
+cd frontend && npm install && cd ..
+```
+
+### 2. Download model weights
+
+```bash
+mkdir -p models
+
+# YOLOv10x (auto-downloads on first run via ultralytics)
+# OR manually:
+wget https://github.com/THU-MIG/yolov10/releases/download/v1.1/yolov10x.pt -P models/
+
+# Depth Anything v2 (auto-downloads from HuggingFace on first run)
+```
+
+### 3. Run
+
+```bash
+# Terminal 1: Backend + pipeline
+python main.py
+
+# Terminal 2: Dashboard
+cd frontend && npm run dev
+```
+
+Open **http://localhost:5173** for the live dashboard.
+
+---
+
+## Modes
+
+| Command | What it does |
+|---|---|
+| `python main.py` | Webcam + API + GUI window |
+| `python main.py --source video.mp4` | Video file |
+| `python main.py --source rtsp://...` | RTSP stream |
+| `python main.py --no-gui` | Headless server |
+| `python main.py --api-only` | API only (no pipeline) |
+
+---
+
+## TensorRT Optimization
+
+For maximum performance, export models to TensorRT FP16:
+
+```bash
+python scripts/export_trt.py --model yolov10x --weights models/yolov10x.pt --precision fp16
+```
+
+Then set `engine.use_tensorrt: true` in `configs/config.yaml`.
+
+---
+
+## Train Anomaly Detector
+
+```bash
+# With synthetic data (for prototyping)
+python scripts/train_anomaly.py --synthetic --epochs 50
+
+# With real data (record tracks first, save as .npy in data/tracks/normal/)
+python scripts/train_anomaly.py --data_dir data/tracks/ --epochs 100
+```
+
+---
+
+## Docker
+
+```bash
+cd docker
+docker compose up --build
+```
+
+---
+
+## API Endpoints
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/health` | GET | Health check |
+| `/stats` | GET | FPS, latency, track count |
+| `/tracks` | GET | Latest track list |
+| `/alerts` | GET | Alert log |
+| `/frame/jpeg` | GET | Latest annotated frame |
+| `/stream/mjpeg` | GET | MJPEG stream (browser-ready) |
+| `/zones` | POST | Add forbidden zone |
+| `/ws` | WS | 30 Hz real-time broadcast |
+
+---
+
+## Configuration
+
+All settings in `configs/config.yaml`. Key options:
+
+```yaml
+detection:
+  model: yolov10x          # or rtdetr-x
+  use_open_vocab: true      # CLIP open-vocabulary classification
+  open_vocab_classes: ["person", "vehicle", "suspicious package"]
+
+tracking:
+  use_reid: true            # Enable re-identification
+
+anomaly:
+  loitering_threshold_s: 5.0
+  forbidden_zones: [[100, 100, 400, 400]]  # [x1,y1,x2,y2]
+
+engine:
+  use_tensorrt: true
+  trt_precision: fp16
+```
+
+---
+
+## Tests
+
+```bash
+pytest tests/ -v --tb=short
+```
+
+---
+
+## Project Structure
+
+```
+omnitrack/
+├── detection/
+│   └── detector.py         # YOLOv10, RT-DETRv2, CLIP head
+├── tracking/
+│   └── tracker.py          # ByteTrack, Kalman filter, ReID
+├── depth/
+│   └── estimator.py        # Depth Anything v2, 3D fusion
+├── anomaly/
+│   └── detector.py         # AnomalyTransformer + rule engine
+├── engine/
+│   └── pipeline.py         # Async pipeline, TRT optimizer
+├── api/
+│   └── server.py           # FastAPI + WebSocket
+├── frontend/
+│   └── src/                # React dashboard
+├── scripts/
+│   ├── export_trt.py       # TensorRT export
+│   └── train_anomaly.py    # Anomaly model training
+├── configs/
+│   └── config.yaml
+├── tests/
+│   └── test_omnitrack.py
+├── docker/
+│   ├── Dockerfile
+│   ├── Dockerfile.frontend
+│   └── docker-compose.yml
+├── main.py
+└── requirements.txt
+```
+
+---
+
+## Publishable Contributions
+
+1. **Depth-fused ByteTrack** — metric 3D trajectories from monocular RGB only
+2. **Open-vocabulary tracking** — CLIP-scored detections for zero-shot class generalization
+3. **AnomalyTransformer over tracks** — spatiotemporal reconstruction-based anomaly detection
+4. **Sub-16ms full-stack latency** — TensorRT + CUDA streams + async pipeline on single GPU
+
+---
+
+## License
+
+MIT
+</file>
+
+<file path="requirements.txt">
+# OmniTrack - Core dependencies
+# Python 3.10+
+#
+# Install with:
+#   pip install -r requirements.txt
+#
+# Notes:
+# - pycuda / TensorRT are NOT required and are intentionally NOT installed.
+# - Transformers / CLIP / onnx are optional. Uncomment the section below
+#   if you actually want open-vocab CLIP classification or RT-DETRv2 or
+#   the HuggingFace Depth-Anything-v2 backend.
+# - mediapipe is NOT used anywhere in the project.
+
+# ── Deep Learning ────────────────────────────────────────────────────────────
+# Use whichever torch wheel matches your CUDA. The default wheel from PyPI
+# is a CPU build and works fine; OmniTrack will auto-fall back to CPU if no
+# CUDA device is found.
+torch>=2.2.0
+torchvision>=0.17.0
+
+# ── Computer Vision ─────────────────────────────────────────────────────────
+opencv-python>=4.9.0
+Pillow>=10.2.0
+
+# ── Detection ───────────────────────────────────────────────────────────────
+ultralytics>=8.1.0          # YOLOv10
+
+# ── Tracking ────────────────────────────────────────────────────────────────
+filterpy>=1.4.5
+scipy>=1.12.0
+lap>=0.4.0
+
+# ── Anomaly detection ──────────────────────────────────────────────────────
+einops>=0.7.0
+
+# ── API & streaming ─────────────────────────────────────────────────────────
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+websockets>=12.0
+python-multipart>=0.0.9
+aiofiles>=23.2.1
+httpx>=0.27.0
+
+# ── Data & serialization ────────────────────────────────────────────────────
+numpy>=1.26.0
+pydantic>=2.6.0
+
+# ── Logging & UX ────────────────────────────────────────────────────────────
+loguru>=0.7.2
+rich>=13.7.0
+
+# ── Configuration ───────────────────────────────────────────────────────────
+PyYAML>=6.0.1
+
+# ── Testing (optional but cheap) ────────────────────────────────────────────
+pytest>=8.0.0
+pytest-asyncio>=0.23.5
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OPTIONAL — uncomment what you need
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Open-vocabulary CLIP detection head (detection.use_open_vocab: true)
+# transformers>=4.38.0
+# git+https://github.com/openai/CLIP.git
+
+# RT-DETRv2 detector backbone
+# transformers>=4.38.0
+# timm>=0.9.16
+
+# HuggingFace Depth-Anything-v2 (depth.enabled: true). If transformers is
+# not installed, OmniTrack silently falls back to MiDaS via torch.hub, and
+# if that also fails it disables depth without breaking the pipeline.
+# transformers>=4.38.0
+
+# ONNX export / inference acceleration
+# onnx>=1.16.0
+# onnxruntime>=1.17.0     # or onnxruntime-gpu for CUDA
+
+# TensorRT optimisation — install separately, not via pip on most systems
+# tensorrt>=10.0.0
+# pycuda>=2024.1          # NOT used — kept commented intentionally
+
+# Production extras
+# redis>=5.0.1
+# celery>=5.3.6
+# prometheus-client>=0.20.0
+</file>
+
+<file path="scripts/export_trt.py">
+"""
+scripts/export_trt.py
+Export detection and depth models to TensorRT engines.
+Usage: python scripts/export_trt.py --model yolov10x --precision fp16
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+
+def export_yolo_to_trt(weights: str, precision: str = "fp16", imgsz: int = 640):
+    """Export YOLOv10 → ONNX → TensorRT."""
+    from ultralytics import YOLO
+    import torch
+
+    print(f"Loading YOLOv10: {weights}")
+    model = YOLO(weights)
+
+    onnx_path = weights.replace(".pt", ".onnx")
+    print(f"Exporting to ONNX: {onnx_path}")
+    model.export(format="onnx", imgsz=imgsz, dynamic=False, simplify=True)
+
+    trt_path = weights.replace(".pt", f"_{precision}.trt")
+    from engine.pipeline import optimize_with_tensorrt
+    success = optimize_with_tensorrt(onnx_path, trt_path, precision=precision)
+    if success:
+        print(f"TRT engine saved: {trt_path}")
+    else:
+        print("TRT export failed. Model will run in PyTorch mode.")
+    return trt_path
+
+
+def export_depth_to_onnx(weights: str, imgsz: int = 518):
+    """Export Depth Anything v2 to ONNX."""
+    import torch
+    from transformers import AutoModelForDepthEstimation
+
+    print("Loading Depth Anything v2 for ONNX export...")
+    model = AutoModelForDepthEstimation.from_pretrained(
+        "depth-anything/Depth-Anything-V2-Large-hf"
+    ).eval()
+
+    dummy = torch.randn(1, 3, imgsz, imgsz)
+    onnx_path = weights if weights.endswith(".onnx") else "models/depth_anything_v2.onnx"
+    os.makedirs("models", exist_ok=True)
+
+    torch.onnx.export(
+        model,
+        dummy,
+        onnx_path,
+        opset_version=17,
+        input_names=["pixel_values"],
+        output_names=["predicted_depth"],
+        dynamic_axes={"pixel_values": {0: "batch"}},
+    )
+    print(f"Depth Anything v2 ONNX saved: {onnx_path}")
+    return onnx_path
+
+
+def main():
+    parser = argparse.ArgumentParser(description="OmniTrack model export to TensorRT")
+    parser.add_argument("--model", default="yolov10x", help="yolov10x or depth")
+    parser.add_argument("--weights", default="models/yolov10x.pt")
+    parser.add_argument("--precision", default="fp16", choices=["fp32", "fp16", "int8"])
+    parser.add_argument("--imgsz", default=640, type=int)
+    args = parser.parse_args()
+
+    os.makedirs("models/trt_cache", exist_ok=True)
+
+    if "depth" in args.model:
+        export_depth_to_onnx(args.weights, args.imgsz)
+    else:
+        export_yolo_to_trt(args.weights, args.precision, args.imgsz)
+
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path="scripts/train_anomaly.py">
+"""
+scripts/train_anomaly.py
+Train the AnomalyTransformer on recorded normal track data.
+Normal tracks are auto-labeled; anomalies are OOD samples.
+
+Usage:
+  python scripts/train_anomaly.py --data_dir data/tracks/ --epochs 50 --batch 64
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, Dataset, random_split
+from loguru import logger
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from anomaly.detector import AnomalyTransformer, encode_track_history
+from tracking.tracker import Track
+
+
+# ──────────────────────────────────────────────
+# Dataset: load saved track histories as numpy arrays
+# ──────────────────────────────────────────────
+
+class TrackDataset(Dataset):
+    """
+    Expects .npy files of shape (T, 9) where T = history_len.
+    Directory: data_dir/normal/*.npy and data_dir/anomaly/*.npy
+    """
+
+    def __init__(self, data_dir: str, history_len: int = 60):
+        self.history_len = history_len
+        self.samples = []
+        self.labels = []
+
+        normal_dir = Path(data_dir) / "normal"
+        anomaly_dir = Path(data_dir) / "anomaly"
+
+        for p in sorted(normal_dir.glob("*.npy")):
+            arr = np.load(p).astype(np.float32)
+            if arr.shape[0] >= history_len:
+                for start in range(0, len(arr) - history_len + 1, history_len // 2):
+                    self.samples.append(arr[start:start + history_len])
+                    self.labels.append(0)
+
+        if anomaly_dir.exists():
+            for p in sorted(anomaly_dir.glob("*.npy")):
+                arr = np.load(p).astype(np.float32)
+                if arr.shape[0] >= history_len:
+                    for start in range(0, len(arr) - history_len + 1, history_len // 2):
+                        self.samples.append(arr[start:start + history_len])
+                        self.labels.append(1)
+
+        logger.info(
+            f"Dataset: {sum(1 for l in self.labels if l==0)} normal, "
+            f"{sum(1 for l in self.labels if l==1)} anomaly samples"
+        )
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        return (
+            torch.from_numpy(self.samples[idx]),
+            torch.tensor(self.labels[idx], dtype=torch.float32),
+        )
+
+
+def generate_synthetic_data(data_dir: str, n: int = 5000, history_len: int = 60):
+    """Generate synthetic normal + anomaly track data for prototyping."""
+    normal_dir = Path(data_dir) / "normal"
+    anomaly_dir = Path(data_dir) / "anomaly"
+    normal_dir.mkdir(parents=True, exist_ok=True)
+    anomaly_dir.mkdir(parents=True, exist_ok=True)
+
+    # Normal: smooth linear + slight random walk in [0.1, 0.9]
+    for i in range(n):
+        T = history_len + np.random.randint(0, 30)
+        cx = np.clip(np.cumsum(np.random.randn(T) * 0.005) + 0.5, 0.05, 0.95)
+        cy = np.clip(np.cumsum(np.random.randn(T) * 0.005) + 0.5, 0.05, 0.95)
+        bw = np.ones(T) * np.random.uniform(0.04, 0.1)
+        bh = np.ones(T) * np.random.uniform(0.1, 0.25)
+        conf = np.clip(np.random.randn(T) * 0.05 + 0.85, 0.3, 1.0)
+        vcx = np.gradient(cx)
+        vcy = np.gradient(cy)
+        speed = np.sqrt(vcx**2 + vcy**2)
+        accel = np.gradient(speed)
+        arr = np.stack([cx, cy, bw, bh, conf, vcx, vcy, speed, accel], axis=1)
+        np.save(normal_dir / f"normal_{i:05d}.npy", arr.astype(np.float32))
+
+    # Anomaly: sudden speed spike or teleport
+    for i in range(n // 4):
+        T = history_len + np.random.randint(0, 30)
+        cx = np.clip(np.cumsum(np.random.randn(T) * 0.003) + 0.5, 0.05, 0.95)
+        cy = np.clip(np.cumsum(np.random.randn(T) * 0.003) + 0.5, 0.05, 0.95)
+        # Inject anomaly: sudden jump
+        spike = np.random.randint(T // 2, T - 5)
+        cx[spike:spike+3] += np.random.choice([-0.3, 0.3])
+        cy[spike:spike+3] += np.random.choice([-0.3, 0.3])
+        bw = np.ones(T) * np.random.uniform(0.04, 0.1)
+        bh = np.ones(T) * np.random.uniform(0.1, 0.25)
+        conf = np.clip(np.random.randn(T) * 0.05 + 0.85, 0.3, 1.0)
+        vcx = np.gradient(cx)
+        vcy = np.gradient(cy)
+        speed = np.sqrt(vcx**2 + vcy**2)
+        accel = np.gradient(speed)
+        arr = np.stack([cx, cy, bw, bh, conf, vcx, vcy, speed, accel], axis=1)
+        np.save(anomaly_dir / f"anomaly_{i:05d}.npy", arr.astype(np.float32))
+
+    logger.success(f"Synthetic data generated → {data_dir}")
+
+
+# ──────────────────────────────────────────────
+# Training loop
+# ──────────────────────────────────────────────
+
+def train(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logger.info(f"Training on {device}")
+
+    if args.synthetic or not Path(args.data_dir).exists():
+        logger.info("Generating synthetic training data...")
+        generate_synthetic_data(args.data_dir, n=args.synthetic_n, history_len=args.history_len)
+
+    dataset = TrackDataset(args.data_dir, history_len=args.history_len)
+    val_n = max(1, int(len(dataset) * 0.1))
+    train_ds, val_ds = random_split(dataset, [len(dataset) - val_n, val_n])
+
+    train_loader = DataLoader(train_ds, batch_size=args.batch, shuffle=True,
+                              num_workers=4, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=args.batch, shuffle=False)
+
+    model = AnomalyTransformer(
+        input_dim=9,
+        d_model=args.d_model,
+        nhead=args.nhead,
+        num_layers=args.nlayers,
+        seq_len=args.history_len,
+    ).to(device)
+
+    if args.resume and Path(args.resume).exists():
+        model.load_state_dict(torch.load(args.resume, map_location=device), strict=False)
+        logger.info(f"Resumed from {args.resume}")
+
+    recon_loss_fn = nn.L1Loss()
+    class_loss_fn = nn.BCELoss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+
+    best_val = float("inf")
+    os.makedirs(args.save_dir, exist_ok=True)
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total_loss = 0
+        for x, labels in train_loader:
+            x, labels = x.to(device), labels.to(device)
+            optimizer.zero_grad()
+            recon, scores, _ = model(x)
+            loss_r = recon_loss_fn(recon, x)
+            loss_c = class_loss_fn(scores, labels)
+            loss = loss_r + 0.3 * loss_c
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            total_loss += loss.item()
+
+        scheduler.step()
+        avg_loss = total_loss / len(train_loader)
+
+        # Validation
+        model.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for x, labels in val_loader:
+                x, labels = x.to(device), labels.to(device)
+                recon, scores, _ = model(x)
+                val_loss += recon_loss_fn(recon, x).item()
+        val_loss /= len(val_loader)
+
+        logger.info(f"Epoch {epoch:3d}/{args.epochs} | train={avg_loss:.4f} val={val_loss:.4f} lr={scheduler.get_last_lr()[0]:.6f}")
+
+        if val_loss < best_val:
+            best_val = val_loss
+            save_path = Path(args.save_dir) / "anomaly_transformer_best.pth"
+            torch.save(model.state_dict(), save_path)
+            logger.success(f"Best model saved → {save_path} (val={val_loss:.4f})")
+
+    logger.success(f"Training complete. Best val loss: {best_val:.4f}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data_dir", default="data/tracks")
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--d_model", type=int, default=256)
+    parser.add_argument("--nhead", type=int, default=8)
+    parser.add_argument("--nlayers", type=int, default=4)
+    parser.add_argument("--history_len", type=int, default=60)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--save_dir", default="models")
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--synthetic", action="store_true", default=True)
+    parser.add_argument("--synthetic_n", type=int, default=5000)
+    args = parser.parse_args()
+    train(args)
+</file>
+
+<file path="tests/__init__.py">
+
+</file>
+
+<file path="tests/test_omnitrack.py">
+"""
+OmniTrack Test Suite
+Run with: pytest tests/ -v --tb=short
+"""
+
+import numpy as np
+import pytest
+import torch
+
+
+# ──────────────────────────────────────────────
+# Detection tests
+# ──────────────────────────────────────────────
+
+class TestDetection:
+    def test_detection_dataclass(self):
+        from detection.detector import Detection
+        d = Detection(
+            bbox=np.array([10, 20, 100, 200], dtype=np.float32),
+            confidence=0.85,
+            class_id=0,
+            class_name="person",
+        )
+        assert d.area == pytest.approx(90 * 180)
+        cx, cy = d.center
+        assert cx == pytest.approx(55.0)
+        assert cy == pytest.approx(110.0)
+        tlwh = d.tlwh
+        assert tlwh[0] == 10 and tlwh[1] == 20
+        assert tlwh[2] == 90 and tlwh[3] == 180
+
+    def test_detection_result_filter(self):
+        from detection.detector import Detection, DetectionResult
+        dets = [
+            Detection(np.zeros(4), 0.9, 0, "person"),
+            Detection(np.zeros(4), 0.3, 1, "car"),
+            Detection(np.zeros(4), 0.6, 0, "person"),
+        ]
+        result = DetectionResult(dets, frame_id=1)
+        filtered = result.filter_by_conf(0.5)
+        assert len(filtered.detections) == 2
+        filtered2 = result.filter_by_class([0])
+        assert len(filtered2.detections) == 2
+
+
+# ──────────────────────────────────────────────
+# Tracking tests
+# ──────────────────────────────────────────────
+
+class TestKalmanFilter:
+    def test_initiate_predict_update(self):
+        from tracking.tracker import KalmanFilter, xyxy_to_cxcywh
+        kf = KalmanFilter()
+        bbox = np.array([100., 200., 200., 400.], dtype=np.float32)
+        meas = xyxy_to_cxcywh(bbox)
+        mean, cov = kf.initiate(meas)
+        assert mean.shape == (8,)
+        assert cov.shape == (8, 8)
+
+        mean2, cov2 = kf.predict(mean, cov)
+        assert mean2.shape == (8,)
+
+        mean3, cov3 = kf.update(mean2, cov2, meas)
+        assert not np.any(np.isnan(mean3))
+
+    def test_gating_distance(self):
+        from tracking.tracker import KalmanFilter, xyxy_to_cxcywh
+        kf = KalmanFilter()
+        bbox = np.array([100., 200., 200., 400.], dtype=np.float32)
+        meas = xyxy_to_cxcywh(bbox)
+        mean, cov = kf.initiate(meas)
+        measurements = np.stack([meas, meas + 1])
+        dists = kf.gating_distance(mean, cov, measurements)
+        assert dists[0] < dists[1]  # exact measurement closer
+
+
+class TestIoU:
+    def test_iou_identical(self):
+        from tracking.tracker import iou_batch
+        a = np.array([[0, 0, 10, 10]], dtype=np.float32)
+        iou = iou_batch(a, a)
+        assert iou[0, 0] == pytest.approx(1.0)
+
+    def test_iou_no_overlap(self):
+        from tracking.tracker import iou_batch
+        a = np.array([[0, 0, 5, 5]], dtype=np.float32)
+        b = np.array([[10, 10, 15, 15]], dtype=np.float32)
+        iou = iou_batch(a, b)
+        assert iou[0, 0] == pytest.approx(0.0)
+
+    def test_iou_partial(self):
+        from tracking.tracker import iou_batch
+        a = np.array([[0, 0, 10, 10]], dtype=np.float32)
+        b = np.array([[5, 5, 15, 15]], dtype=np.float32)
+        iou = iou_batch(a, b)
+        inter = 5 * 5
+        union = 100 + 100 - inter
+        assert iou[0, 0] == pytest.approx(inter / union)
+
+
+class TestByteTracker:
+    def test_tracker_init(self):
+        from tracking.tracker import ByteTracker
+        cfg = {"track_thresh": 0.5, "track_buffer": 30, "match_thresh": 0.8, "use_reid": False}
+        tracker = ByteTracker(cfg, device="cpu")
+        assert tracker.frame_id == 0
+        assert len(tracker.tracked_tracks) == 0
+
+    def test_tracker_update_creates_tracks(self):
+        from tracking.tracker import ByteTracker
+        from detection.detector import Detection
+        cfg = {"track_thresh": 0.5, "track_buffer": 30, "match_thresh": 0.8, "use_reid": False}
+        tracker = ByteTracker(cfg, device="cpu")
+
+        det = Detection(
+            bbox=np.array([100., 100., 200., 300.], dtype=np.float32),
+            confidence=0.9,
+            class_id=0,
+            class_name="person",
+        )
+        tracks = tracker.update([det])
+        assert tracker.frame_id == 1
+
+        # Update a second time to get confirmed tracks
+        tracks = tracker.update([det])
+        assert len(tracks) >= 1
+        assert tracks[0].class_name == "person"
+
+    def test_tracker_reset(self):
+        from tracking.tracker import ByteTracker
+        cfg = {"track_thresh": 0.5, "track_buffer": 30, "match_thresh": 0.8, "use_reid": False}
+        tracker = ByteTracker(cfg, device="cpu")
+        tracker.frame_id = 42
+        tracker.reset()
+        assert tracker.frame_id == 0
+        assert tracker._next_id == 1
+
+
+# ──────────────────────────────────────────────
+# Depth tests
+# ──────────────────────────────────────────────
+
+class TestDepth:
+    def test_camera_intrinsics(self):
+        from depth.estimator import CameraIntrinsics
+        cam = CameraIntrinsics(fx=1000., fy=1000., cx=320., cy=240.)
+        X, Y, Z = cam.pixel_to_camera(320., 240., 5.)
+        assert X == pytest.approx(0.)
+        assert Y == pytest.approx(0.)
+        assert Z == pytest.approx(5.)
+
+    def test_sample_depth_bbox(self):
+        from depth.estimator import DepthEstimator
+        cfg = {"enabled": True, "metric_depth": False}
+        est = DepthEstimator.__new__(DepthEstimator)
+        est.cfg = cfg
+        est.enabled = True
+        est._dav2 = type("m", (), {"_model": None})()
+        est.intrinsics = __import__("depth.estimator", fromlist=["CameraIntrinsics"]).CameraIntrinsics()
+        est._metric_depth = False
+        est._scale_factor = 10.0
+        est._track_3d_prev = {}
+
+        # Create a uniform depth map
+        depth = np.ones((100, 100), dtype=np.float32) * 0.6
+        bbox = np.array([10, 10, 50, 80], dtype=np.float32)
+        d = est.sample_depth_for_bbox(depth, bbox)
+        assert d == pytest.approx(0.6)
+
+
+# ──────────────────────────────────────────────
+# Anomaly detection tests
+# ──────────────────────────────────────────────
+
+class TestAnomalyTransformer:
+    def test_forward_shape(self):
+        from anomaly.detector import AnomalyTransformer
+        model = AnomalyTransformer(input_dim=9, d_model=64, nhead=4, num_layers=2, seq_len=30)
+        model.eval()
+        x = torch.randn(4, 30, 9)
+        with torch.no_grad():
+            recon, scores, enc = model(x)
+        assert recon.shape == x.shape
+        assert scores.shape == (4,)
+        assert enc.shape == (4, 30, 64)
+
+    def test_reconstruction_error(self):
+        from anomaly.detector import AnomalyTransformer
+        model = AnomalyTransformer(input_dim=9, d_model=64, nhead=4, num_layers=2, seq_len=30)
+        x = torch.zeros(2, 30, 9)
+        recon = torch.zeros(2, 30, 9)
+        err = model.reconstruction_error(x, recon)
+        assert err.shape == (2, 30)
+        assert err.sum() == pytest.approx(0.)
+
+    def test_encode_track_history(self):
+        from anomaly.detector import encode_track_history
+        from tracking.tracker import Track, TrackState
+        import numpy as np
+
+        t = Track(track_id=1, class_id=0, class_name="person")
+        for i in range(20):
+            bbox = np.array([100. + i, 100., 200. + i, 300.], dtype=np.float32)
+            t.bbox_history.append(bbox)
+            t.conf_history.append(0.9)
+            t.frame_history.append(i)
+
+        feats = encode_track_history(t, history_len=60, frame_w=1920, frame_h=1080)
+        assert feats.shape == (60, 9)
+        # First part should be zero-padded
+        assert np.all(feats[:40] == 0)
+        # Last 20 rows should have data
+        assert np.any(feats[40:] != 0)
+
+
+# ──────────────────────────────────────────────
+# Integration smoke test
+# ──────────────────────────────────────────────
+
+class TestIntegration:
+    def test_detection_to_tracking_pipeline(self):
+        """End-to-end: create detections → update tracker → get tracks."""
+        from detection.detector import Detection, DetectionResult
+        from tracking.tracker import ByteTracker
+        import numpy as np
+
+        cfg = {"track_thresh": 0.5, "track_buffer": 10, "match_thresh": 0.8, "use_reid": False}
+        tracker = ByteTracker(cfg, device="cpu")
+
+        # Simulate 5 frames with same detection
+        for frame_i in range(5):
+            det = Detection(
+                bbox=np.array([100. + frame_i, 100., 200. + frame_i, 300.], dtype=np.float32),
+                confidence=0.9,
+                class_id=0,
+                class_name="person",
+            )
+            tracks = tracker.update([det])
+
+        assert len(tracks) == 1
+        assert tracks[0].hit_streak >= 1
+        assert tracks[0].class_name == "person"
+        assert len(tracks[0].bbox_history) >= 4
+</file>
+
+<file path="tracking/__init__.py">
+
+</file>
+
+<file path="tracking/tracker.py">
+"""
+OmniTrack Multi-Object Tracking Module
+Implements ByteTrack with optional StrongSORT ReID integration.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np 
+from pathlib import Path
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from loguru import logger
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial.distance import cdist
+
+from detection.detector import Detection
+
+
+# ──────────────────────────────────────────────
+# Data types
+# ──────────────────────────────────────────────
+
+class TrackState(Enum):
+    NEW = "new"
+    TRACKED = "tracked"
+    LOST = "lost"
+    REMOVED = "removed"
+
+
+@dataclass
+class Track3D:
+    """3D position estimate fused from depth."""
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0   # depth in meters
+    vx: float = 0.0
+    vy: float = 0.0
+    vz: float = 0.0
+
+
+@dataclass
+class Track:
+    """Single object track with full history."""
+    track_id: int
+    class_id: int
+    class_name: str
+    state: TrackState = TrackState.NEW
+
+    # Current estimate
+    bbox: np.ndarray = field(default_factory=lambda: np.zeros(4))
+    confidence: float = 0.0
+
+    # History
+    bbox_history: List[np.ndarray] = field(default_factory=list)
+    conf_history: List[float] = field(default_factory=list)
+    frame_history: List[int] = field(default_factory=list)
+
+    # Kalman state (managed by KalmanFilter)
+    mean: Optional[np.ndarray] = None
+    covariance: Optional[np.ndarray] = None
+
+    # ReID feature buffer
+    reid_features: List[np.ndarray] = field(default_factory=list)
+    reid_feature_max: int = 100
+
+    # 3D
+    pos3d: Optional[Track3D] = None
+
+    # Metadata
+    frame_id_start: int = 0
+    frame_id_last: int = 0
+    hit_streak: int = 0
+    time_since_update: int = 0
+
+    # CLIP features (last seen)
+    clip_feature: Optional[np.ndarray] = None
+
+    @property
+    def age(self) -> int:
+        return self.frame_id_last - self.frame_id_start
+
+    @property
+    def center(self) -> Tuple[float, float]:
+        return (
+            float((self.bbox[0] + self.bbox[2]) / 2),
+            float((self.bbox[1] + self.bbox[3]) / 2),
+        )
+
+    @property
+    def tlwh(self) -> np.ndarray:
+        x1, y1, x2, y2 = self.bbox
+        return np.array([x1, y1, x2 - x1, y2 - y1], dtype=np.float32)
+
+    def update_reid(self, feature: np.ndarray):
+        self.reid_features.append(feature)
+        if len(self.reid_features) > self.reid_feature_max:
+            self.reid_features.pop(0)
+
+    @property
+    def reid_mean_feature(self) -> Optional[np.ndarray]:
+        if not self.reid_features:
+            return None
+        feats = np.stack(self.reid_features)
+        mean = feats.mean(axis=0)
+        norm = np.linalg.norm(mean)
+        return mean / (norm + 1e-8)
+
+    def to_dict(self) -> dict:
+        return {
+            "track_id": self.track_id,
+            "class_id": self.class_id,
+            "class_name": self.class_name,
+            "state": self.state.value,
+            "bbox": self.bbox.tolist(),
+            "confidence": round(self.confidence, 3),
+            "center": list(self.center),
+            "age": self.age,
+            "hit_streak": self.hit_streak,
+            "pos3d": {
+                "x": round(self.pos3d.x, 3),
+                "y": round(self.pos3d.y, 3),
+                "z": round(self.pos3d.z, 3),
+            } if self.pos3d else None,
+        }
+
+
+# ──────────────────────────────────────────────
+# Kalman Filter (constant velocity model)
+# ──────────────────────────────────────────────
+
+class KalmanFilter:
+    """
+    8-dimensional state: [cx, cy, w, h, vx, vy, vw, vh]
+    Measurement: [cx, cy, w, h]
+    """
+
+    ndim = 4  # measurement dim
+    dt = 1.0
+
+    def __init__(self):
+        self.F = np.eye(8, dtype=np.float32)
+        for i in range(4):
+            self.F[i, i + 4] = self.dt
+
+        self.H = np.eye(4, 8, dtype=np.float32)
+
+        self._std_weight_pos = 1.0 / 20
+        self._std_weight_vel = 1.0 / 160
+
+    def initiate(self, measurement: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        mean_pos = measurement
+        mean_vel = np.zeros(4, dtype=np.float32)
+        mean = np.concatenate([mean_pos, mean_vel])
+        h = measurement[3]  # height
+        std = [
+            2 * self._std_weight_pos * h,
+            2 * self._std_weight_pos * h,
+            1e-2,
+            2 * self._std_weight_pos * h,
+            10 * self._std_weight_vel * h,
+            10 * self._std_weight_vel * h,
+            1e-5,
+            10 * self._std_weight_vel * h,
+        ]
+        covariance = np.diag(np.square(std)).astype(np.float32)
+        return mean, covariance
+
+    def predict(
+        self, mean: np.ndarray, covariance: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        h = mean[3]
+        std = [
+            self._std_weight_pos * h,
+            self._std_weight_pos * h,
+            1e-2,
+            self._std_weight_pos * h,
+            self._std_weight_vel * h,
+            self._std_weight_vel * h,
+            1e-5,
+            self._std_weight_vel * h,
+        ]
+        Q = np.diag(np.square(std)).astype(np.float32)
+        mean = self.F @ mean
+        covariance = self.F @ covariance @ self.F.T + Q
+        return mean, covariance
+
+    def update(
+        self,
+        mean: np.ndarray,
+        covariance: np.ndarray,
+        measurement: np.ndarray,
+        confidence: float = 1.0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        h = mean[3]
+        std = [
+            self._std_weight_pos * h,
+            self._std_weight_pos * h,
+            1e-1,
+            self._std_weight_pos * h,
+        ]
+        R = np.diag(np.square(std)).astype(np.float32) / (confidence + 1e-6)
+        S = self.H @ covariance @ self.H.T + R
+        K = covariance @ self.H.T @ np.linalg.inv(S)
+        innovation = measurement - self.H @ mean
+        mean = mean + K @ innovation
+        covariance = covariance - K @ S @ K.T
+        return mean, covariance
+
+    def project(
+        self, mean: np.ndarray, covariance: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        h = mean[3]
+        std = [
+            self._std_weight_pos * h,
+            self._std_weight_pos * h,
+            1e-1,
+            self._std_weight_pos * h,
+        ]
+        R = np.diag(np.square(std)).astype(np.float32)
+        projected_mean = self.H @ mean
+        projected_cov = self.H @ covariance @ self.H.T + R
+        return projected_mean, projected_cov
+
+    def gating_distance(
+        self,
+        mean: np.ndarray,
+        covariance: np.ndarray,
+        measurements: np.ndarray,
+    ) -> np.ndarray:
+        pm, pc = self.project(mean, covariance)
+        chol = np.linalg.cholesky(pc)
+        diff = measurements - pm
+        z = np.linalg.solve(chol, diff.T).T
+        return np.sum(z ** 2, axis=1)
+
+
+def xyxy_to_cxcywh(bbox: np.ndarray) -> np.ndarray:
+    x1, y1, x2, y2 = bbox
+    return np.array([(x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1], dtype=np.float32)
+
+
+def cxcywh_to_xyxy(m: np.ndarray) -> np.ndarray:
+    cx, cy, w, h = m[:4]
+    return np.array([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], dtype=np.float32)
+
+
+# ──────────────────────────────────────────────
+# IoU helpers
+# ──────────────────────────────────────────────
+
+def iou_batch(bboxes_a: np.ndarray, bboxes_b: np.ndarray) -> np.ndarray:
+    """Compute IoU between every pair (N, M) -> (N, M)."""
+    area_a = (bboxes_a[:, 2] - bboxes_a[:, 0]) * (bboxes_a[:, 3] - bboxes_a[:, 1])
+    area_b = (bboxes_b[:, 2] - bboxes_b[:, 0]) * (bboxes_b[:, 3] - bboxes_b[:, 1])
+
+    inter_x1 = np.maximum(bboxes_a[:, None, 0], bboxes_b[None, :, 0])
+    inter_y1 = np.maximum(bboxes_a[:, None, 1], bboxes_b[None, :, 1])
+    inter_x2 = np.minimum(bboxes_a[:, None, 2], bboxes_b[None, :, 2])
+    inter_y2 = np.minimum(bboxes_a[:, None, 3], bboxes_b[None, :, 3])
+
+    inter_w = np.maximum(0, inter_x2 - inter_x1)
+    inter_h = np.maximum(0, inter_y2 - inter_y1)
+    inter = inter_w * inter_h
+
+    union = area_a[:, None] + area_b[None, :] - inter
+    return inter / (union + 1e-7)
+
+
+def hungarian_match(
+    cost_matrix: np.ndarray,
+    threshold: float,
+) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
+    """
+    Returns (matched_pairs, unmatched_a_ids, unmatched_b_ids).
+    cost_matrix: (N_tracks x M_dets)
+    """
+    if cost_matrix.size == 0:
+        return [], list(range(cost_matrix.shape[0])), list(range(cost_matrix.shape[1]))
+
+    row_ids, col_ids = linear_sum_assignment(cost_matrix)
+    matches = []
+    unmatched_a = list(range(cost_matrix.shape[0]))
+    unmatched_b = list(range(cost_matrix.shape[1]))
+
+    for r, c in zip(row_ids, col_ids):
+        if cost_matrix[r, c] <= threshold:
+            matches.append((r, c))
+            unmatched_a.remove(r)
+            unmatched_b.remove(c)
+
+    return matches, unmatched_a, unmatched_b
+
+
+# ──────────────────────────────────────────────
+# Lightweight ReID network (OSNet-style)
+# ──────────────────────────────────────────────
+
+class ReIDNetwork(nn.Module):
+    """
+    Lightweight OSNet-inspired Re-Identification network.
+    Outputs L2-normalized 512-dim feature vectors.
+    """
+
+    def __init__(self, feature_dim: int = 512):
+        super().__init__()
+        self.feature_dim = feature_dim
+        self.backbone = nn.Sequential(
+            # Block 1
+            nn.Conv2d(3, 64, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
+            nn.Conv2d(64, 64, 3, padding=1, bias=False),
+            nn.BatchNorm2d(64), nn.ReLU(inplace=True),
+            # Block 2
+            nn.Conv2d(64, 128, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+            nn.Conv2d(128, 128, 3, padding=1, bias=False),
+            nn.BatchNorm2d(128), nn.ReLU(inplace=True),
+            # Block 3
+            nn.Conv2d(128, 256, 3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(256), nn.ReLU(inplace=True),
+            nn.Conv2d(256, 256, 3, padding=1, bias=False),
+            nn.BatchNorm2d(256), nn.ReLU(inplace=True),
+            # Global pool
+            nn.AdaptiveAvgPool2d((1, 1)),
+        )
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(256, feature_dim),
+            nn.BatchNorm1d(feature_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feats = self.backbone(x)
+        feats = self.head(feats)
+        return F.normalize(feats, dim=1)
+
+
+class ReIDExtractor:
+    """Extracts ReID features for crop batches."""
+
+    def __init__(self, weights: str, device: str = "cuda", input_size: Tuple[int, int] = (256, 128)):
+        self.device = device
+        self.input_size = input_size  # (H, W)
+        self.model = ReIDNetwork(feature_dim=512).to(device)
+        p = Path(weights)
+        if p.exists():
+            state = torch.load(weights, map_location=device)
+            self.model.load_state_dict(state, strict=False)
+            logger.info(f"ReID weights loaded from {weights}")
+        else:
+            logger.warning(f"ReID weights not found at {weights}. Using random init.")
+        self.model.eval()
+
+    @torch.inference_mode()
+    def extract(self, frame: np.ndarray, bboxes: np.ndarray) -> np.ndarray:
+        """
+        frame: HxWxC BGR
+        bboxes: Nx4 [x1,y1,x2,y2]
+        Returns: Nx512 float32 numpy
+        """
+        import cv2
+        if len(bboxes) == 0:
+            return np.zeros((0, 512), dtype=np.float32)
+
+        H, W = self.input_size
+        crops = []
+        for x1, y1, x2, y2 in bboxes.astype(int):
+            x1, y1 = max(0, x1), max(0, y1)
+            x2 = min(frame.shape[1], x2)
+            y2 = min(frame.shape[0], y2)
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0:
+                crop = np.zeros((H, W, 3), dtype=np.uint8)
+            crop = cv2.resize(crop, (W, H))
+            crop = crop[:, :, ::-1].astype(np.float32) / 255.0
+            crop = (crop - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
+            crops.append(torch.from_numpy(crop.transpose(2, 0, 1)).float())
+
+        batch = torch.stack(crops).to(self.device)
+        feats = self.model(batch)
+        return feats.cpu().numpy()
+
+
+# ──────────────────────────────────────────────
+# ByteTracker
+# ──────────────────────────────────────────────
+
+class ByteTracker:
+    """
+    ByteTrack implementation with Kalman filter and optional ReID.
+    Reference: ByteTrack (Zhang et al., ECCV 2022)
+    """
+
+    def __init__(self, cfg: dict, device: str = "cuda"):
+        self.track_thresh = cfg.get("track_thresh", 0.5)
+        self.track_buffer = cfg.get("track_buffer", 30)
+        self.match_thresh = cfg.get("match_thresh", 0.8)
+        self.max_time_lost = self.track_buffer
+
+        self.kalman = KalmanFilter()
+        self._next_id = 1
+        self.frame_id = 0
+
+        self.tracked_tracks: List[Track] = []
+        self.lost_tracks: List[Track] = []
+        self.removed_tracks: List[Track] = []
+
+        self.reid: Optional[ReIDExtractor] = None
+        if cfg.get("use_reid", False):
+            self.reid = ReIDExtractor(
+                weights=cfg.get("reid_weights", "models/osnet_x1_0.pth"),
+                device=device,
+                input_size=cfg.get("reid_input_size", [256, 128]),
+            )
+
+        self.reid_threshold = cfg.get("reid_threshold", 0.4)
+        self.max_reid_distance = cfg.get("max_reid_distance", 0.6)
+
+        logger.info(f"ByteTracker initialized | ReID={'enabled' if self.reid else 'disabled'}")
+
+    def _new_track(self, det: Detection) -> Track:
+        # Promote new track straight to TRACKED with hit_streak=1 so the
+        # bounding box appears on the frame it was detected on, and so the
+        # track participates in subsequent matching. (Without this, NEW
+        # tracks get stuck and never transition to TRACKED -> output is
+        # always empty -> no boxes are ever drawn.)
+        t = Track(
+            track_id=self._next_id,
+            class_id=det.class_id,
+            class_name=det.class_name,
+            state=TrackState.TRACKED,
+            bbox=det.bbox.copy(),
+            confidence=det.confidence,
+            frame_id_start=self.frame_id,
+            frame_id_last=self.frame_id,
+            hit_streak=1,
+            time_since_update=0,
+        )
+        # Seed history with the first observation so visualization
+        # has a center to work with for trajectory tails.
+        t.bbox_history.append(t.bbox.copy())
+        t.conf_history.append(t.confidence)
+        t.frame_history.append(self.frame_id)
+        self._next_id += 1
+        meas = xyxy_to_cxcywh(det.bbox)
+        t.mean, t.covariance = self.kalman.initiate(meas)
+        return t
+
+    def _predict_all(self, tracks: List[Track]):
+        for t in tracks:
+            if t.mean is not None:
+                t.mean, t.covariance = self.kalman.predict(t.mean, t.covariance)
+
+    def _update_track(self, track: Track, det: Detection, reid_feat: Optional[np.ndarray] = None):
+        meas = xyxy_to_cxcywh(det.bbox)
+        track.mean, track.covariance = self.kalman.update(
+            track.mean, track.covariance, meas, det.confidence
+        )
+        track.bbox = cxcywh_to_xyxy(track.mean)
+        track.confidence = det.confidence
+        track.class_id = det.class_id
+        track.class_name = det.class_name
+        track.state = TrackState.TRACKED
+        track.frame_id_last = self.frame_id
+        track.hit_streak += 1
+        track.time_since_update = 0
+        track.bbox_history.append(track.bbox.copy())
+        track.conf_history.append(det.confidence)
+        track.frame_history.append(self.frame_id)
+        if reid_feat is not None:
+            track.update_reid(reid_feat)
+        if det.clip_features is not None:
+            track.clip_feature = det.clip_features
+
+    def _iou_cost(self, tracks: List[Track], dets: List[Detection]) -> np.ndarray:
+        pred_bboxes = np.stack([cxcywh_to_xyxy(t.mean) for t in tracks])
+        det_bboxes = np.stack([d.bbox for d in dets])
+        iou = iou_batch(pred_bboxes, det_bboxes)
+        return 1.0 - iou  # cost = 1 - IoU
+
+    def _reid_cost(
+        self,
+        tracks: List[Track],
+        dets: List[Detection],
+        reid_feats: Optional[np.ndarray],
+    ) -> np.ndarray:
+        if reid_feats is None or len(reid_feats) == 0:
+            return np.ones((len(tracks), len(dets)))
+        track_feats = np.stack([
+            t.reid_mean_feature if t.reid_mean_feature is not None
+            else np.zeros(512)
+            for t in tracks
+        ])
+        det_feats = reid_feats
+        dist = cdist(track_feats, det_feats, metric="cosine")
+        return dist
+
+    def update(
+        self,
+        detections: List[Detection],
+        frame: Optional[np.ndarray] = None,
+    ) -> List[Track]:
+        self.frame_id += 1
+
+        # Split detections into high/low confidence
+        high_dets = [d for d in detections if d.confidence >= self.track_thresh]
+        low_dets = [d for d in detections if d.confidence < self.track_thresh]
+
+        # Extract ReID features for high-conf dets
+        reid_feats: Optional[np.ndarray] = None
+        if self.reid is not None and frame is not None and high_dets:
+            bboxes = np.stack([d.bbox for d in high_dets])
+            reid_feats = self.reid.extract(frame, bboxes)
+
+        # Predict positions for all tracks
+        active = [t for t in self.tracked_tracks if t.state == TrackState.TRACKED]
+        lost = list(self.lost_tracks)
+        self._predict_all(active + lost)
+
+        # ── Stage 1: Match active tracks to high-conf dets ──
+        matched1, unmatched_tracks1, unmatched_dets1 = [], list(range(len(active))), list(range(len(high_dets)))
+
+        if active and high_dets:
+            cost = self._iou_cost(active, high_dets)
+            if self.reid is not None and reid_feats is not None:
+                reid_cost = self._reid_cost(active, high_dets, reid_feats)
+                cost = 0.6 * cost + 0.4 * reid_cost
+            matched1, unmatched_tracks1, unmatched_dets1 = hungarian_match(cost, 1 - self.match_thresh)
+
+        for ti, di in matched1:
+            feat = reid_feats[di] if reid_feats is not None else None
+            self._update_track(active[ti], high_dets[di], feat)
+
+        # ── Stage 2: Match remaining active tracks to low-conf dets ──
+        remaining_active = [active[i] for i in unmatched_tracks1]
+        if remaining_active and low_dets:
+            cost = self._iou_cost(remaining_active, low_dets)
+            matched2, unmatched_tracks2, _ = hungarian_match(cost, 0.5)
+            for ti, di in matched2:
+                self._update_track(remaining_active[ti], low_dets[di])
+            for i in unmatched_tracks2:
+                remaining_active[i].state = TrackState.LOST
+                remaining_active[i].hit_streak = 0
+                remaining_active[i].time_since_update += 1
+        else:
+            for t in remaining_active:
+                t.state = TrackState.LOST
+                t.hit_streak = 0
+                t.time_since_update += 1
+
+        # ── Stage 3: Match lost tracks to unmatched high dets (re-entry) ──
+        unmatched_high_dets = [high_dets[i] for i in unmatched_dets1]
+        if lost and unmatched_high_dets:
+            cost = self._iou_cost(lost, unmatched_high_dets)
+            if self.reid is not None:
+                lost_reid = None
+                if frame is not None and unmatched_high_dets:
+                    bboxes = np.stack([d.bbox for d in unmatched_high_dets])
+                    lost_reid = self.reid.extract(frame, bboxes)
+                if lost_reid is not None:
+                    reid_cost = self._reid_cost(lost, unmatched_high_dets, lost_reid)
+                    cost = 0.5 * cost + 0.5 * reid_cost
+            matched3, _, unmatched_new_dets = hungarian_match(cost, 0.7)
+            for ti, di in matched3:
+                t = lost[ti]
+                feat = None
+                if self.reid is not None and frame is not None:
+                    bboxes = np.expand_dims(unmatched_high_dets[di].bbox, 0)
+                    feat_arr = self.reid.extract(frame, bboxes)
+                    feat = feat_arr[0] if len(feat_arr) > 0 else None
+                self._update_track(t, unmatched_high_dets[di], feat)
+                t.state = TrackState.TRACKED
+                self.lost_tracks.remove(t)
+                self.tracked_tracks.append(t)
+            unmatched_high_dets = [unmatched_high_dets[i] for i in unmatched_new_dets]
+
+        # Create new tracks for unmatched detections
+        for det in unmatched_high_dets:
+            new_t = self._new_track(det)
+            if self.reid is not None and frame is not None:
+                bboxes = np.expand_dims(det.bbox, 0)
+                feats = self.reid.extract(frame, bboxes)
+                if len(feats) > 0:
+                    new_t.update_reid(feats[0])
+            self.tracked_tracks.append(new_t)
+
+        # Mark over-age lost tracks as removed
+        for t in list(self.lost_tracks):
+            t.time_since_update += 1
+            if t.time_since_update > self.max_time_lost:
+                t.state = TrackState.REMOVED
+                self.lost_tracks.remove(t)
+                self.removed_tracks.append(t)
+
+        # Move tracked→lost for time_since_update > 0 (set above)
+        for t in list(self.tracked_tracks):
+            if t.state == TrackState.LOST:
+                self.tracked_tracks.remove(t)
+                self.lost_tracks.append(t)
+
+        # Return active confirmed tracks (age ≥ 1)
+        output = [
+            t for t in self.tracked_tracks
+            if t.state == TrackState.TRACKED and t.hit_streak >= 1
+        ]
+        return output
+
+    def reset(self):
+        self.tracked_tracks.clear()
+        self.lost_tracks.clear()
+        self.removed_tracks.clear()
+        self._next_id = 1
+        self.frame_id = 0
+        logger.info("ByteTracker reset")
+</file>
+
+</files>
