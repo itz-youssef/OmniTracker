@@ -1,6 +1,6 @@
 # OmniTrack 🎯
 
-**God-level real-time multi-modal computer vision system.**
+**real-time multi-modal computer vision system.**
 
 YOLOv10/RT-DETRv2 detection · ByteTrack+ReID tracking · Depth Anything v2 monocular 3D · Spatiotemporal anomaly detection · FastAPI WebSocket API · React dashboard — all at **60+ FPS** on a single GPU.
 
